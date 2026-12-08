@@ -3,7 +3,7 @@ use ratatui::{
 	layout::{Constraint, Direction, Layout},
 	style::Style,
 	text::{Line, Span},
-	widgets::{Cell, Padding, Paragraph, Row, Table},
+	widgets::{Cell, Padding, Paragraph, Row, Table, TableState},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -83,31 +83,53 @@ pub fn draw_index(frame: &mut Frame, app: &mut App) {
 	};
 	frame.render_widget(help, vertical[2]);
 
+	let index_area = vertical[1];
+	let visible_rows = usize::from(index_area.height.saturating_sub(header_height(app.slim_mode)));
+	app.index_page_size = visible_rows.max(1);
+
 	// Search results come from all groups, so they show their group instead of the date.
 	let show_groups = !app.groups.is_empty() && !app.query.is_empty();
 	let group_style = Style::new().fg(app.theme.accent).bold();
-	let (groups, entries) = (&app.groups, &app.entries);
-	let group_rows = app.group_rows.iter().map(|&index| {
-		let group = &groups[index];
-		let name = Span::styled(format!("{}/", group.name), group_style);
-		if app.slim_mode {
-			Row::new([Cell::from(name)])
+
+	// Keep the app's selection and scroll offset relative to the combined list (groups, then entries).
+	let count = app.group_rows.len() + app.filtered.len();
+	let selected = app.index_state.selected().filter(|&row| row < count);
+	let mut offset = app.index_state.offset().min(count.saturating_sub(visible_rows.max(1)));
+	if visible_rows > 0
+		&& let Some(selected) = selected
+	{
+		offset = offset.clamp(selected.saturating_sub(visible_rows - 1), selected);
+	}
+	*app.index_state.offset_mut() = offset;
+	let end = offset.saturating_add(visible_rows).min(count);
+
+	let groups = &app.groups;
+	let entries = &app.entries;
+	let group_len = app.group_rows.len();
+	let rows = (offset..end).map(|row| {
+		if row < group_len {
+			let group = &groups[app.group_rows[row]];
+			let name = Span::styled(format!("{}/", group.name), group_style);
+			if app.slim_mode {
+				Row::new([Cell::from(name)])
+			} else {
+				Row::new([Cell::from(name), Cell::from(group_contents(groups, entries, group.id)), Cell::from("")])
+			}
 		} else {
-			Row::new([Cell::from(name), Cell::from(group_contents(groups, entries, group.id)), Cell::from("")])
+			let entry = &entries[app.filtered[row - group_len]];
+			if app.slim_mode {
+				Row::new([Cell::from(slim_row(entry, &app.theme))])
+			} else if show_groups {
+				Row::new([
+					Cell::from(entry.name.as_str()),
+					Cell::from(masked_user(entry, &app.theme)),
+					Cell::from(crate::groups::path(groups, entry.group)),
+				])
+			} else {
+				Row::new([Cell::from(entry.name.as_str()), Cell::from(masked_user(entry, &app.theme)), Cell::from(entry.date_last_modify.as_str())])
+			}
 		}
 	});
-	let entry_rows = app.filtered.iter().map(|&i| {
-		let entry = &entries[i];
-		let user = masked_user(entry, &app.theme);
-		if app.slim_mode {
-			Row::new([Cell::from(slim_row(entry, &app.theme))])
-		} else if show_groups {
-			Row::new([Cell::from(entry.name.as_str()), Cell::from(user), Cell::from(crate::groups::path(groups, entry.group))])
-		} else {
-			Row::new([Cell::from(entry.name.as_str()), Cell::from(user), Cell::from(entry.date_last_modify.as_str())])
-		}
-	});
-	let rows = group_rows.chain(entry_rows);
 
 	let column_widths = if app.slim_mode {
 		vec![Constraint::Percentage(100)]
@@ -122,10 +144,8 @@ pub fn draw_index(frame: &mut Frame, app: &mut App) {
 		let last = if show_groups { "Group" } else { "Modified" };
 		table_index = table_index.header(Row::new(["Name", "User", last]).style(Style::new().bold().fg(app.theme.header)));
 	}
-	let index_area = vertical[1];
-	let header_height = header_height(app.slim_mode);
-	app.index_page_size = index_area.height.saturating_sub(header_height).max(1) as usize;
-	frame.render_stateful_widget(table_index, index_area, &mut app.index_state);
+	let mut visible_state = TableState::default().with_selected(selected.filter(|&row| (offset..end).contains(&row)).map(|row| row - offset));
+	frame.render_stateful_widget(table_index, index_area, &mut visible_state);
 
 	let query_area = vertical[0];
 	let fields = if app.search_notes { "[Name/User/Notes]" } else { "[Name/User]" };
@@ -146,4 +166,39 @@ pub fn draw_index(frame: &mut Frame, app: &mut App) {
 	let cursor_x = field.x.saturating_add(u16::try_from(cursor_column).unwrap_or(u16::MAX).min(field.width.saturating_sub(1)));
 	frame.set_cursor_position((cursor_x, field.y));
 	super::draw_input(frame, query_area, section, input, &app.theme);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use ratatui::{Terminal, backend::TestBackend};
+	use zeroize::Zeroizing;
+
+	#[test]
+	fn index_window_tracks_selection_and_preserves_global_offset() {
+		let mut app = crate::app::start(false, Zeroizing::new(String::new()));
+		app.entries = (0..999)
+			.map(|i| {
+				let mut entry = Entry::default();
+				entry.name = format!("Vault {i:03}");
+				entry
+			})
+			.collect();
+		app.filtered = (0..999).collect();
+		let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+		app.index_state.select(Some(998));
+		let frame = terminal.draw(|frame| draw_index(frame, &mut app)).unwrap();
+		assert_eq!(app.index_state.selected(), Some(998));
+		assert_eq!(app.index_state.offset(), 999 - app.index_page_size);
+		let rendered: String = frame.buffer.content.iter().map(|cell| cell.symbol()).collect();
+		assert!(rendered.contains("Vault 998"));
+		assert!(!rendered.contains("Vault 000"));
+
+		app.index_state.select(Some(0));
+		let frame = terminal.draw(|frame| draw_index(frame, &mut app)).unwrap();
+		assert_eq!(app.index_state.offset(), 0);
+		let rendered: String = frame.buffer.content.iter().map(|cell| cell.symbol()).collect();
+		assert!(rendered.contains("Vault 000"));
+		assert!(!rendered.contains("Vault 998"));
+	}
 }
