@@ -11,7 +11,8 @@ This is a fork of [pepa65/kptui](https://github.com/pepa65/kptui), which deliber
 It adds what a KeePassXC user on a text console or over SSH may miss:
 * **Remote vaults over SFTP**: `database = "sftp://host/path/vault.kdbx"`, used through a local copy,
   with changes from other devices merged in when saving.
-* **Groups**: the Index browses the groups (folders) of the vault.
+* **Groups**: the Index browses the groups (folders) of the vault, and creates, renames and deletes them,
+  with a Recycle Bin like KeePassXC's.
 * **Additional attributes**: the custom fields of KeePassXC's Advanced section, shown and editable.
 
 To install it: `cargo install --git https://github.com/Nibblex/kptui --branch nibblex --locked kptui`,
@@ -52,7 +53,11 @@ but the download links in "Installing" are upstream's.
   - Searching looks in all groups, and then shows the group of each entry instead of its date.
   - New entries (`Ctrl-n`) go into the current group, and the title of an entry shows its group.
   - `Esc` first clears the search, then goes up a group, then quits.
-  - Groups can't be created, renamed or deleted in kptui, but saving keeps them and the entries in them.
+  - `Ctrl-g` creates a group in the current group, and `Ctrl-r` renames the selected group.
+    The name gets typed in the field at the top: `Enter` saves it, `Esc` cancels.
+  - Like in KeePassXC, `Ctrl-d` moves the selected group or entry to the Recycle Bin, which gets created when needed.
+    In the Recycle Bin, `Ctrl-d` deletes permanently, also the Recycle Bin itself with all it holds.
+    Nothing new can be created in it, and searching leaves it out.
   - A vault without groups works just like before.
 * **Hidden passwords**: In an entry, the password shows as dots until `Ctrl-r` shows it, and `Ctrl-r` hides it again.
   This works while editing the password too, and it's hidden again whenever an entry gets opened or closed.
@@ -83,6 +88,8 @@ but the download links in "Installing" are upstream's.
     both get merged first, entry by entry and field by field. If the same field was changed differently,
     the newest version wins, and the other one is kept as an extra entry with " (conflict)" after its name.
     An entry deleted on one side but changed on the other is kept. Protecting an attribute counts as a change.
+    Groups created, renamed or moved (like to the Recycle Bin) on either side are kept, and so is a group
+    deleted on one side when the other side added or changed something in it.
   - What another device saves during an upload gets merged and uploaded too, with one exception
     (see [Security notes](#security-notes)).
   - Changes that couldn't be uploaded stay in the local copy, and the Index title says "(not uploaded)".

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -71,6 +72,14 @@ pub enum AttributeEdit {
 	Value(usize),
 }
 
+/// What's waiting on the Index for its deletion to be confirmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexDelete {
+	/// An entry, as an index into `entries`.
+	Entry(usize),
+	Group(GroupId),
+}
+
 pub struct TotpCache {
 	pub code: Zeroizing<String>,
 	pub next: Zeroizing<String>,
@@ -97,7 +106,9 @@ pub struct App {
 	pub max_len: usize,
 	pub index_state: TableState,
 	pub index_page_size: usize,
-	pub confirm_index_delete: Option<usize>,
+	pub confirm_index_delete: Option<IndexDelete>,
+	/// The name being typed on the Index for a new group, or for renaming one.
+	pub group_naming: Option<crate::input::group_edit::GroupNaming>,
 	pub edit_state: ListState,
 	pub edit_entry: Option<Entry>,
 	pub edit_original: Option<Entry>,
@@ -130,6 +141,8 @@ pub struct App {
 	pub group: Option<GroupId>,
 	/// The subgroups on the Index, above the entries, as indices into `groups`.
 	pub group_rows: Vec<usize>,
+	/// The Recycle Bin and the groups in it. Searching leaves their entries out.
+	pub in_recycle_bin: HashSet<GroupId>,
 	pub kdbx: Option<Database>,
 	pub db_key: Option<DatabaseKey>,
 	pub theme: Theme,
@@ -189,6 +202,10 @@ impl App {
 				if query.is_empty() {
 					return entry.group == self.group;
 				}
+				// Like in KeePassXC, what's in the Recycle Bin doesn't show up in searches.
+				if entry.group.is_some_and(|group| self.in_recycle_bin.contains(&group)) {
+					return false;
+				}
 				Zeroizing::new(entry.name.to_lowercase()).contains(query.as_str())
 					|| Zeroizing::new(entry.user.to_lowercase()).contains(query.as_str())
 					|| (self.search_notes && Zeroizing::new(entry.notes.to_lowercase()).contains(query.as_str()))
@@ -212,6 +229,12 @@ impl App {
 		if self.group.is_some_and(|id| !self.groups.iter().any(|group| group.id == id)) {
 			self.group = None;
 		}
+		self.in_recycle_bin = self
+			.kdbx
+			.as_ref()
+			.and_then(crate::groups::recycle_bin)
+			.map(|bin| crate::groups::subtree(&self.groups, bin))
+			.unwrap_or_default();
 		// Searching covers all groups, so subgroups only show when browsing.
 		self.group_rows = if self.query.is_empty() { crate::groups::children(&self.groups, self.group) } else { Vec::new() };
 		self.filtered = self.compute_filtered();
@@ -241,6 +264,20 @@ impl App {
 		self.filtered.iter().position(|&index| index == entry).map(|position| position + self.group_rows.len())
 	}
 
+	/// Whether something on the Index is waiting for an answer: a deletion to
+	/// confirm, or the name of a group.
+	#[cfg(all(feature = "gui", target_os = "linux", target_env = "gnu"))]
+	pub fn index_prompt(&self) -> bool {
+		self.confirm_index_delete.is_some() || self.group_naming.is_some()
+	}
+
+	/// Selects the row of a group, when it's on the Index.
+	pub fn select_group(&mut self, id: GroupId) {
+		if let Some(row) = self.group_rows.iter().position(|&index| self.groups[index].id == id) {
+			self.index_state.select(Some(row));
+		}
+	}
+
 	/// The path of a group, like `/Internet/Email`.
 	pub fn group_path(&self, group: Option<GroupId>) -> String {
 		crate::groups::path(&self.groups, group)
@@ -262,9 +299,7 @@ impl App {
 		};
 		self.group = self.groups.iter().find(|group| group.id == current).and_then(|group| group.parent);
 		self.refresh_filter();
-		if let Some(row) = self.group_rows.iter().position(|&index| self.groups[index].id == current) {
-			self.index_state.select(Some(row));
-		}
+		self.select_group(current);
 		true
 	}
 }
@@ -341,6 +376,7 @@ fn new_app(slim_mode: bool, password: Zeroizing<String>) -> anyhow::Result<App> 
 		index_state: TableState::default().with_selected(Some(0)),
 		index_page_size: 1,
 		confirm_index_delete: None,
+		group_naming: None,
 		edit_state: ListState::default(),
 		edit_entry: None,
 		edit_original: None,
@@ -365,6 +401,7 @@ fn new_app(slim_mode: bool, password: Zeroizing<String>) -> anyhow::Result<App> 
 		groups: Vec::new(),
 		group: None,
 		group_rows: Vec::new(),
+		in_recycle_bin: HashSet::new(),
 		kdbx: None,
 		db_key: None,
 		creating_database: false,

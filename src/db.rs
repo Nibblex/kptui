@@ -382,12 +382,6 @@ fn write_entry(db: &mut Database, entry: &mut Entry) -> anyhow::Result<()> {
 	Ok(())
 }
 
-pub fn delete_entry(path: &Path, key: &DatabaseKey, db: &mut Database, id: EntryId) -> anyhow::Result<()> {
-	db.entry_mut(id).context("entry no longer exists in the database")?.remove();
-
-	save_database(path, key, db, &mut [])
-}
-
 fn apply_fields(e: &mut EntryMut<'_>, entry: &Entry) {
 	let mut changed = e.update_unprotected(fields::TITLE, &entry.name)
 		| e.update_protected(fields::USERNAME, &entry.user)
@@ -741,10 +735,11 @@ mod tests {
 			let (reopened, _, saved) = unlock_database(&path, &password, None).unwrap();
 			assert_eq!(reopened.config.version, keepass::config::DatabaseVersion::KDB4(minor));
 			assert_eq!(saved.len(), 1);
-			super::delete_entry(&path, &key, &mut db, entries[0].id.unwrap()).unwrap();
+			crate::groups::delete_entry(&mut db, entries[0].id.unwrap()).unwrap();
+			save_database(&path, &key, &mut db, &mut []).unwrap();
 			let (reopened, _, saved) = unlock_database(&path, &password, None).unwrap();
 			assert_eq!(reopened.config.version, keepass::config::DatabaseVersion::KDB4(minor));
-			assert!(saved.is_empty());
+			assert_eq!(saved[0].group, reopened.recycle_bin, "deleting moves to the Recycle Bin");
 		}
 	}
 }

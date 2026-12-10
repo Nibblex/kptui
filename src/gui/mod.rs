@@ -255,7 +255,7 @@ impl Session {
 					return SelectionChange::Clear;
 				}
 			}
-			Input::Press { button, x, y, time } if self.app.screen == Screen::Index && self.app.confirm_index_delete.is_none() => match button {
+			Input::Press { button, x, y, time } if self.app.screen == Screen::Index && !self.app.index_prompt() => match button {
 				1 => {
 					let first_row = usize::from(SEARCH_HEIGHT + header_height(self.app.slim_mode));
 					let row = self.viewport.row_at(x, y).and_then(|row| row.checked_sub(first_row));

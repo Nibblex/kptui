@@ -20,13 +20,24 @@ pub(crate) fn header_height(slim_mode: bool) -> u16 {
 	u16::from(!slim_mode)
 }
 
-fn help_items(slim_mode: bool, esc: &str) -> &'static [&'static str] {
-	match (slim_mode, esc) {
-		(true, _) => &["[^f]", "[Enter]", "[Esc]", "[^n]", "[^d]", "[^c]"],
-		(false, "Clear") => &["[^f] Filter", "[Enter] View", "[Esc] Clear", "[^n] New", "[^d] Delete", "[^c] Config"],
-		(false, "Up") => &["[^f] Filter", "[Enter] View", "[Esc] Up", "[^n] New", "[^d] Delete", "[^c] Config"],
-		(false, _) => &["[^f] Filter", "[Enter] View", "[Esc] Quit", "[^n] New", "[^d] Delete", "[^c] Config"],
-	}
+fn help_items(app: &App) -> Vec<&'static str> {
+	let items = if let Some(naming) = &app.group_naming {
+		vec![if naming.renaming.is_some() { "[Enter] Rename" } else { "[Enter] Create" }, "[Esc] Cancel"]
+	} else {
+		let on_group = app.selected_group().is_some();
+		let esc = match esc_action(app) {
+			"Clear" => "[Esc] Clear",
+			"Up" => "[Esc] Up",
+			_ => "[Esc] Quit",
+		};
+		let mut items = vec!["[^f] Filter", if on_group { "[Enter] Open" } else { "[Enter] View" }, esc, "[^n] New", "[^g] New group"];
+		if on_group {
+			items.push("[^r] Rename");
+		}
+		items.extend(["[^d] Delete", "[^c] Config"]);
+		items
+	};
+	if app.slim_mode { items.into_iter().map(|item| item.split(' ').next().unwrap_or(item)).collect() } else { items }
 }
 
 /// What Esc does on the Index (see `input::index`).
@@ -40,17 +51,30 @@ fn esc_action(app: &App) -> &'static str {
 	}
 }
 
-/// What a group holds, like "2 groups, 5 entries".
+/// What a group holds directly, like "2 groups, 5 entries".
 fn group_contents(groups: &[GroupInfo], entries: &[Entry], id: GroupId) -> String {
-	let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
 	let groups = groups.iter().filter(|group| group.parent == Some(id)).count();
 	let entries = entries.iter().filter(|entry| entry.group == Some(id)).count();
-	match (groups, entries) {
-		(0, 0) => "empty".to_string(),
-		(0, entries) => count(entries, "entry", "entries"),
-		(groups, 0) => count(groups, "group", "groups"),
-		(groups, entries) => format!("{}, {}", count(groups, "group", "groups"), count(entries, "entry", "entries")),
+	crate::groups::describe(groups, entries)
+}
+
+/// The status, wrapped at spaces to fit the width, as it can be long.
+fn wrap_status(status: &str, width: u16) -> Vec<String> {
+	let width = usize::from(width).max(1);
+	let mut lines = Vec::new();
+	let mut current = String::new();
+	for (index, word) in status.split(' ').enumerate() {
+		if index > 0 && !current.is_empty() {
+			if current.width() + 1 + word.width() > width {
+				lines.push(std::mem::take(&mut current).trim_end().to_string());
+			} else {
+				current.push(' ');
+			}
+		}
+		current.push_str(word);
 	}
+	lines.push(current);
+	lines
 }
 
 fn masked_user<'a>(entry: &'a Entry, theme: &Theme) -> Line<'a> {
@@ -68,19 +92,19 @@ fn slim_row<'a>(entry: &'a Entry, theme: &Theme) -> Line<'a> {
 pub fn draw_index(frame: &mut Frame, app: &mut App) {
 	let full_area = frame.area();
 	let help_width = full_area.width;
-	let help_lines = wrap_help_items(help_items(app.slim_mode, esc_action(app)), help_width);
+	let help_lines = match &app.status {
+		Some(status) => wrap_status(status, help_width),
+		None => wrap_help_items(&help_items(app), help_width),
+	};
 	let help_height = help_lines.len() as u16;
 	let vertical = Layout::default()
 		.direction(Direction::Vertical)
 		.constraints([Constraint::Length(SEARCH_HEIGHT), Constraint::Fill(1), Constraint::Length(help_height)])
 		.split(full_area);
 	let help_text = help_lines.join("\n");
-	let help = if let Some(status) = &app.status {
-		// Replace the help text with the latest status message.
-		Paragraph::new(status.as_str()).style(Style::new().fg(app.theme.warning))
-	} else {
-		Paragraph::new(help_text).style(Style::new().fg(app.theme.accent))
-	};
+	// The latest status message replaces the help text.
+	let color = if app.status.is_some() { app.theme.warning } else { app.theme.accent };
+	let help = Paragraph::new(help_text).style(Style::new().fg(color));
 	frame.render_widget(help, vertical[2]);
 
 	let index_area = vertical[1];
@@ -148,6 +172,20 @@ pub fn draw_index(frame: &mut Frame, app: &mut App) {
 	frame.render_stateful_widget(table_index, index_area, &mut visible_state);
 
 	let query_area = vertical[0];
+	if let Some(naming) = &app.group_naming {
+		// The name of a group gets typed where the search usually goes.
+		let title = match naming.renaming {
+			Some(id) => format!("Rename group {} ", app.group_path(Some(id))),
+			None => format!("New group in {} ", app.group_path(naming.parent)),
+		};
+		let section = super::section(&title, &app.theme, 0).padding(Padding::ZERO);
+		let field = section.inner(query_area);
+		let (visible, cursor_column) = naming.editor.single_line_view(usize::from(field.width));
+		let cursor_x = field.x.saturating_add(u16::try_from(cursor_column).unwrap_or(u16::MAX).min(field.width.saturating_sub(1)));
+		frame.set_cursor_position((cursor_x, field.y));
+		super::draw_input(frame, query_area, section, Paragraph::new(visible.as_str()), &app.theme);
+		return;
+	}
 	let fields = if app.search_notes { "[Name/User/Notes]" } else { "[Name/User]" };
 	let title = if app.groups.is_empty() {
 		format!("Index {fields} ")
@@ -173,6 +211,58 @@ mod tests {
 	use super::*;
 	use ratatui::{Terminal, backend::TestBackend};
 	use zeroize::Zeroizing;
+
+	#[test]
+	fn shows_the_group_shortcuts_and_the_name_being_typed() {
+		let mut app = crate::app::start(false, Zeroizing::new(String::new()));
+		let mut db = keepass::Database::new();
+		crate::groups::add_group(&mut db, None, "Internet").unwrap();
+		db.root_mut().add_entry().set_unprotected(keepass::db::fields::TITLE, "Router");
+		app.entries = crate::db::entries_of(&db);
+		app.kdbx = Some(db);
+		app.refresh_filter();
+		let mut terminal = Terminal::new(TestBackend::new(120, 10)).unwrap();
+		let mut screen = |app: &mut App| {
+			let frame = terminal.draw(|frame| draw_index(frame, app)).unwrap();
+			let width = usize::from(frame.area.width);
+			let cells: Vec<&str> = frame.buffer.content.iter().map(|cell| cell.symbol()).collect();
+			cells.chunks(width).map(|line| line.concat().trim_end().to_string()).collect::<Vec<_>>().join("\n")
+		};
+
+		let shown = screen(&mut app);
+		assert!(shown.contains("[Enter] Open") && shown.contains("[^g] New group") && shown.contains("[^r] Rename"), "{shown}");
+		app.index_state.select(Some(1));
+		let shown = screen(&mut app);
+		assert!(shown.contains("[Enter] View") && !shown.contains("[^r] Rename"), "{shown}");
+
+		app.index_state.select(Some(0));
+		crate::input::group_edit::start_rename(&mut app);
+		let shown = screen(&mut app);
+		assert!(shown.starts_with("Rename group /Internet\nInternet"), "{shown}");
+		assert!(shown.contains("[Enter] Rename  [Esc] Cancel"), "{shown}");
+		app.group_naming = None;
+		crate::input::group_edit::start_new(&mut app);
+		assert!(screen(&mut app).starts_with("New group in /\n"));
+	}
+
+	#[test]
+	fn long_statuses_wrap_instead_of_getting_cut() {
+		let status = "Move group Internet (1 group, 2 entries) to the Recycle Bin? [y] Confirm and save  [Esc] Cancel";
+		assert_eq!(wrap_status(status, 200), [status]);
+		assert_eq!(
+			wrap_status(status, 70),
+			["Move group Internet (1 group, 2 entries) to the Recycle Bin? [y]", "Confirm and save  [Esc] Cancel"]
+		);
+		assert_eq!(wrap_status("Confirm and save  [Esc] Cancel", 17), ["Confirm and save", "[Esc] Cancel"]);
+		assert_eq!(wrap_status("", 10), [""]);
+
+		let mut app = crate::app::start(false, Zeroizing::new(String::new()));
+		app.status = Some(status.to_string());
+		let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+		let frame = terminal.draw(|frame| draw_index(frame, &mut app)).unwrap();
+		let shown: String = frame.buffer.content.iter().map(|cell| cell.symbol()).collect();
+		assert!(shown.contains("[Esc] Cancel"), "{shown}");
+	}
 
 	#[test]
 	fn index_window_tracks_selection_and_preserves_global_offset() {

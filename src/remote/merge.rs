@@ -11,6 +11,14 @@
 //! - An entry deleted on one side is deleted, unless the other side changed
 //!   it: a change wins over a deletion.
 //!
+//! Groups get the same treatment:
+//! - Groups added here are kept, and so are their names and places changed here.
+//! - A group deleted here is deleted, unless the server added something to it.
+//! - A group deleted on the server comes back when something in it was added or
+//!   changed here.
+//! - Entries and groups moved here, like to the Recycle Bin, end up there.
+//! - When both sides created a Recycle Bin, the server's one gets what's in both.
+//!
 //! Protecting an additional attribute counts as a change, too. Its text and its
 //! protection are merged separately, so these can't conflict. For the standard
 //! fields it doesn't count, as kptui sets their protection itself, and an empty
@@ -22,6 +30,7 @@ use keepass::Database;
 use keepass::db::{Entry, EntryId, GroupId, Times, Value, fields};
 
 use crate::db::is_standard_field;
+use crate::groups::{GroupInfo, groups_of};
 
 /// What the merge had to resolve.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -37,6 +46,14 @@ pub fn merge(base: Option<&Database>, local: &Database, server: &Database) -> (D
 	let mut report = Report::default();
 	let local_parents = parents(local);
 	let server_parents = parents(server);
+	let local_tree = Tree::of(local);
+	let base_tree = base.map(Tree::of);
+	merge_groups(&mut merged, base_tree.as_ref(), &local_tree);
+	// The group of an entry here, in the merged database.
+	let place = |merged: &mut Database, id: &EntryId| {
+		let group = local_parents.get(id).copied().filter(|&group| group != local.root().id());
+		local_tree.ensure(merged, group)
+	};
 
 	let mut ids: Vec<EntryId> = local.iter_all_entries().map(|entry| entry.id()).collect();
 	ids.extend(server.iter_all_entries().map(|entry| entry.id()));
@@ -55,7 +72,10 @@ pub fn merge(base: Option<&Database>, local: &Database, server: &Database) -> (D
 		match (base_entry.as_deref(), local_entry.as_deref(), server_entry.as_deref()) {
 			(_, None, None) | (None, None, Some(_)) => {}
 			// Added here.
-			(None, Some(local), None) => add(&mut merged, Some(id), local.fields.clone(), local.times.clone(), local_parents.get(&id)),
+			(None, Some(local), None) => {
+				let group = place(&mut merged, &id);
+				add(&mut merged, Some(id), local.fields.clone(), local.times.clone(), Some(&group));
+			}
 			// Deleted here: only when the server didn't change it.
 			(Some(base), None, Some(server)) => {
 				if same_entry(base, server) {
@@ -67,7 +87,8 @@ pub fn merge(base: Option<&Database>, local: &Database, server: &Database) -> (D
 			// Deleted on the server: kept when it was changed here.
 			(Some(base), Some(local), None) => {
 				if !same_entry(base, local) {
-					add(&mut merged, Some(id), local.fields.clone(), local.times.clone(), local_parents.get(&id));
+					let group = place(&mut merged, &id);
+					add(&mut merged, Some(id), local.fields.clone(), local.times.clone(), Some(&group));
 					report.kept += 1;
 				}
 			}
@@ -83,10 +104,118 @@ pub fn merge(base: Option<&Database>, local: &Database, server: &Database) -> (D
 		}
 	}
 
+	if let Some(base) = base {
+		// Entries moved here.
+		let base_parents = parents(base);
+		for (id, &group) in &local_parents {
+			if base_parents.get(id).is_some_and(|&was| was != group) && merged.entry(*id).is_some() {
+				let group = place(&mut merged, id);
+				merged.move_entry(*id, group);
+			}
+		}
+	}
+	if let Some(base_tree) = &base_tree {
+		// Groups deleted here, when nothing is left in them. Subgroups go first.
+		for &id in base_tree.order.iter().rev() {
+			if !local_tree.nodes.contains_key(&id)
+				&& merged.group(id).is_some_and(|group| group.entry_ids().next().is_none() && group.group_ids().next().is_none())
+			{
+				merged.remove_group(id);
+			}
+		}
+	}
+
+	// The Recycle Bin, as chosen here.
+	let bin = |db: &Database| (db.recycle_bin, db.recycle_bin_enabled);
+	if base.map_or(merged.recycle_bin.is_none(), |base| bin(base) != bin(local)) {
+		merged.recycle_bin = local.recycle_bin.filter(|&id| merged.group(id).is_some());
+		merged.recycle_bin_enabled = local.recycle_bin_enabled;
+	}
+	// When both sides created a Recycle Bin, the server's one gets what's in both.
+	let created_here = local.recycle_bin.filter(|&id| server.group(id).is_none() && base.is_none_or(|base| base.group(id).is_none()));
+	if let (Some(ours), Some(theirs)) = (created_here, crate::groups::recycle_bin(server))
+		&& ours != theirs
+		&& let Some(group) = merged.group(ours)
+		&& merged.group(theirs).is_some()
+	{
+		let (groups, entries): (Vec<GroupId>, Vec<EntryId>) = (group.group_ids().collect(), group.entry_ids().collect());
+		groups.into_iter().for_each(|id| _ = merged.move_group(id, theirs));
+		entries.into_iter().for_each(|id| _ = merged.move_entry(id, theirs));
+		merged.remove_group(ours);
+		merged.recycle_bin = Some(theirs);
+		merged.recycle_bin_enabled = true;
+	}
 	if base.is_none_or(|base| base.config.kdf_config != local.config.kdf_config) {
 		merged.config.kdf_config = local.config.kdf_config.clone();
 	}
 	(merged, report)
+}
+
+/// The groups below the root group of a database.
+struct Tree {
+	/// Parents before their children.
+	order: Vec<GroupId>,
+	nodes: HashMap<GroupId, GroupInfo>,
+}
+
+impl Tree {
+	fn of(db: &Database) -> Self {
+		let groups = groups_of(db);
+		Self { order: groups.iter().map(|group| group.id).collect(), nodes: groups.into_iter().map(|group| (group.id, group)).collect() }
+	}
+
+	/// Makes sure a group from this tree (`None`: the root group) is in another
+	/// database, adding it where it is here if it isn't, and also the groups it's
+	/// in. Returns the group, or the root group if it couldn't be added.
+	fn ensure(&self, db: &mut Database, id: Option<GroupId>) -> GroupId {
+		let root = db.root().id();
+		let Some(id) = id else {
+			return root;
+		};
+		if db.group(id).is_some() {
+			return id;
+		}
+		let Some(node) = self.nodes.get(&id) else {
+			return root;
+		};
+		let parent = self.ensure(db, node.parent);
+		if let Some(mut parent) = db.group_mut(parent)
+			&& let Ok(mut group) = parent.add_group_with_id(id)
+		{
+			group.name = node.name.clone();
+			return id;
+		}
+		root
+	}
+}
+
+/// Applies the groups added, renamed and moved here.
+fn merge_groups(merged: &mut Database, base: Option<&Tree>, local: &Tree) {
+	for id in &local.order {
+		let here = &local.nodes[id];
+		let was = base.and_then(|base| base.nodes.get(id));
+		if merged.group(*id).is_none() {
+			// Added here. When deleted on the server, it only comes back for what
+			// was added or changed in it here.
+			if was.is_none() {
+				local.ensure(merged, Some(*id));
+			}
+			continue;
+		}
+		// Without a base, nothing counts as changed here.
+		let Some(was) = was else {
+			continue;
+		};
+		if here.name != was.name
+			&& let Some(mut group) = merged.group_mut(*id)
+		{
+			group.name = here.name.clone();
+		}
+		if here.parent != was.parent {
+			let parent = local.ensure(merged, here.parent);
+			merged.move_group(*id, parent);
+		}
+	}
 }
 
 /// Merges an entry changed on both sides. Returns whether a field conflicted.
@@ -212,7 +341,7 @@ fn remove(db: &mut Database, id: EntryId) {
 mod tests {
 	use super::{Report, merge};
 	use keepass::Database;
-	use keepass::db::{EntryId, Times, fields};
+	use keepass::db::{EntryId, GroupId, Times, fields};
 
 	fn add(db: &mut Database, title: &str, password: &str) -> EntryId {
 		let mut root = db.root_mut();
@@ -329,6 +458,123 @@ mod tests {
 		server.root_mut().add_entry().set_unprotected(fields::TITLE, "Elsewhere");
 		let (merged, _) = merge(Some(&base), &local, &server);
 		assert!(merged.group(group).expect("group should exist").entry(id).is_some());
+	}
+
+	fn new_group(db: &mut Database, parent: Option<GroupId>, name: &str) -> GroupId {
+		crate::groups::add_group(db, parent, name).expect("group should be added")
+	}
+
+	/// The paths of all groups, sorted.
+	fn paths(db: &Database) -> Vec<String> {
+		let groups = crate::groups::groups_of(db);
+		let mut paths: Vec<String> = groups.iter().map(|group| crate::groups::path(&groups, Some(group.id))).collect();
+		paths.sort();
+		paths
+	}
+
+	/// The path of the group an entry is in.
+	fn place(db: &Database, id: EntryId) -> String {
+		let groups = crate::groups::groups_of(db);
+		crate::groups::path(&groups, crate::groups::entry_groups(db).get(&id).copied())
+	}
+
+	#[test]
+	fn groups_added_renamed_and_moved_here_are_kept() {
+		let (mut base, _, _, id) = setup();
+		let a = new_group(&mut base, None, "A");
+		let b = new_group(&mut base, None, "B");
+		let (mut local, mut server) = (base.clone(), base.clone());
+		let new = new_group(&mut local, Some(a), "New");
+		let bank = local.group_mut(new).expect("group should exist").add_entry().id();
+		crate::groups::rename_group(&mut local, b, "Bee").expect("group should be renamed");
+		assert!(local.move_group(a, b));
+		set(&mut server, id, fields::PASSWORD, "new there");
+		new_group(&mut server, None, "Server");
+
+		let (merged, report) = merge(Some(&base), &local, &server);
+		assert_eq!(paths(&merged), ["/Bee", "/Bee/A", "/Bee/A/New", "/Server"]);
+		assert_eq!(place(&merged, bank), "/Bee/A/New");
+		assert_eq!(get(&merged, id, fields::PASSWORD).as_deref(), Some("new there"));
+		assert_eq!(report, Report::default());
+
+		// Without a base, nothing counts as renamed or moved here, but what's new is kept.
+		let (merged, _) = merge(None, &local, &server);
+		assert_eq!(paths(&merged), ["/A", "/A/New", "/B", "/Server"]);
+		assert_eq!(place(&merged, bank), "/A/New");
+	}
+
+	#[test]
+	fn a_group_deleted_here_stays_unless_the_server_added_to_it() {
+		let (mut base, _, _, id) = setup();
+		let group = new_group(&mut base, None, "Old");
+		let old = base.group_mut(group).expect("group should exist").add_entry().id();
+		let (mut local, mut server) = (base.clone(), base.clone());
+		assert!(local.remove_group(group));
+		set(&mut server, id, fields::NOTES, "changed there");
+		let (merged, _) = merge(Some(&base), &local, &server);
+		assert!(merged.group(group).is_none() && merged.entry(old).is_none());
+
+		let added = server.group_mut(group).expect("group should exist").add_entry().id();
+		let (merged, _) = merge(Some(&base), &local, &server);
+		assert_eq!(place(&merged, added), "/Old");
+		assert!(merged.entry(old).is_none());
+	}
+
+	#[test]
+	fn a_group_deleted_on_the_server_comes_back_for_changes_here() {
+		let (mut base, _, _, _) = setup();
+		let group = new_group(&mut base, None, "Old");
+		let old = base.group_mut(group).expect("group should exist").add_entry().id();
+		let (mut local, mut server) = (base.clone(), base.clone());
+		assert!(server.remove_group(group));
+		let (merged, _) = merge(Some(&base), &local, &server);
+		assert!(merged.group(group).is_none(), "unchanged here");
+
+		set(&mut local, old, fields::PASSWORD, "changed here");
+		let (merged, report) = merge(Some(&base), &local, &server);
+		assert_eq!((place(&merged, old), report.kept), ("/Old".to_string(), 1));
+
+		let mut local = base.clone();
+		new_group(&mut local, Some(group), "Inner");
+		let (merged, _) = merge(Some(&base), &local, &server);
+		assert_eq!(paths(&merged), ["/Old", "/Old/Inner"]);
+	}
+
+	#[test]
+	fn what_was_moved_to_the_recycle_bin_here_stays_there() {
+		let (mut base, _, _, id) = setup();
+		let group = new_group(&mut base, None, "Old");
+		let (mut local, mut server) = (base.clone(), base.clone());
+		crate::groups::delete_group(&mut local, group).expect("group should be deleted");
+		crate::groups::delete_entry(&mut local, id).expect("entry should be deleted");
+		set(&mut server, id, fields::NOTES, "changed there");
+
+		let (merged, report) = merge(Some(&base), &local, &server);
+		assert_eq!(paths(&merged), ["/Recycle Bin", "/Recycle Bin/Old"]);
+		assert_eq!(place(&merged, id), "/Recycle Bin");
+		assert_eq!(get(&merged, id, fields::NOTES).as_deref(), Some("changed there"));
+		assert_eq!((merged.recycle_bin, merged.recycle_bin_enabled), (local.recycle_bin, true));
+		assert_eq!(report, Report::default());
+
+		// The Recycle Bin of the server stays, when it wasn't changed here.
+		let (merged, _) = merge(Some(&local), &local, &server);
+		assert_eq!(merged.recycle_bin, None);
+	}
+
+	#[test]
+	fn a_recycle_bin_created_on_both_sides_ends_up_as_one() {
+		let (mut base, _, _, id) = setup();
+		let group = new_group(&mut base, None, "Old");
+		let (mut local, mut server) = (base.clone(), base.clone());
+		crate::groups::delete_entry(&mut local, id).expect("entry should be deleted");
+		crate::groups::delete_group(&mut server, group).expect("group should be deleted");
+		for base in [Some(&base), None] {
+			let (merged, _) = merge(base, &local, &server);
+			assert_eq!(paths(&merged), ["/Recycle Bin", "/Recycle Bin/Old"]);
+			// Without a base, nothing counts as moved here.
+			assert_eq!(place(&merged, id), if base.is_some() { "/Recycle Bin" } else { "/" });
+			assert_eq!((merged.recycle_bin, merged.recycle_bin_enabled), (server.recycle_bin, true));
+		}
 	}
 
 	#[test]

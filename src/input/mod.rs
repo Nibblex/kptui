@@ -3,6 +3,7 @@ pub mod command;
 pub mod edit;
 pub mod fieldedit;
 pub mod fieldview;
+pub mod group_edit;
 pub mod index;
 pub mod login;
 pub mod settings;
