@@ -5,19 +5,17 @@
 [![license](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://github.com/pepa65/kptui/blob/main/LICENSE.md)
 [![downloads](https://img.shields.io/crates/d/kptui.svg)](https://crates.io/crates/kptui)
 
-# kptui 0.46.0-nibblex.2
+# kptui 0.48.0-nibblex.1
 ## About this fork
 This is a fork of [pepa65/kptui](https://github.com/pepa65/kptui), which deliberately stays small.
 It adds what a KeePassXC user on a text console or over SSH may miss:
 * **Remote vaults over SFTP**: `database = "sftp://host/path/vault.kdbx"`, used through a local copy,
   with changes from other devices merged in when saving.
-* **Groups**: the Index browses the groups (folders) of the vault, and creates, renames and deletes them,
-  with a Recycle Bin like KeePassXC's.
 * **Additional attributes**: the custom fields of KeePassXC's Advanced section, shown and editable.
 
 To install it: `cargo install --git https://github.com/Nibblex/kptui --branch nibblex --locked kptui`,
 or get a binary from the [releases](https://github.com/Nibblex/kptui/releases).
-`kptui version` shows the fork's version, like `0.46.0-nibblex.2`. Everything below describes this fork,
+`kptui version` shows the fork's version, like `0.48.0-nibblex.1`. Everything below describes this fork,
 but the download links in "Installing" are upstream's.
 
 **Highly secure TUI password manager for [KeePass](https://keepass.info/) KDBX vaults (includes Linux GUI)**
@@ -45,20 +43,12 @@ but the download links in "Installing" are upstream's.
   but password-only vaults are also supported.
 * **Configurable KDF iterations**: If more or less paranoid (the default `90` is a high setting).
 * **Configurable KDF memory**: The default for new databases is `256 MiB` (requiring RAM usage for most CPUs).
-* **Filtered search**: Start typing on the index screen to filter entries on Name & User,
-  or on Name/User/Notes (toggled by `Ctrl-f`).
-* **Groups**: The Index browses the groups (folders) of the vault, like KeePass on the desktop:
-  the subgroups of the current group come first, with a `/` after their name, then its entries.
-  - `Enter` (or `Right`) opens a group, and `Esc` (or `Left`) goes back up. The title shows where you are, like `/Internet/Email`.
-  - Searching looks in all groups, and then shows the group of each entry instead of its date.
-  - New entries (`Ctrl-n`) go into the current group, and the title of an entry shows its group.
-  - `Esc` first clears the search, then goes up a group, then quits.
-  - `Ctrl-g` creates a group in the current group, and `Ctrl-r` renames the selected group.
-    The name gets typed in the field at the top: `Enter` saves it, `Esc` cancels.
-  - Like in KeePassXC, `Ctrl-d` moves the selected group or entry to the Recycle Bin, which gets created when needed.
-    In the Recycle Bin, `Ctrl-d` deletes permanently, also the Recycle Bin itself with all it holds.
-    Nothing new can be created in it, and searching leaves it out.
-  - A vault without groups works just like before.
+* **Filtered search**: Start typing on the index screen to filter **all** entries and groups on Name and User (for entries), or on Name/User/Notes (toggled by `Ctrl-f`). `Esc` clears the search filtering. ("All" doesn't include the Recycle Bin!)
+* **Groups**: By default, entries live in the root `/` group, and that is what the Index page displays.
+  - Listed first are the (direct child) groups, then the entries in the current group. Group can be navigated with `Enter`/`Right` and `Left`/`Esc` to go back.
+  - On the Index page, `Ctrl-g` opens a Groups management page where groups can be selected, added, renamed, moved and deleted.
+  - Deletion of groups and entries is either irreversible, or a Recycle Bin can be used. The deletion confirmation dialog allows to switch between these modes, and the preference is kept.
+  - Select the Recycle Bin group to browse its contents. Deleting this group permanently empties it.
 * **Hidden passwords**: In an entry, the password shows as dots until `Ctrl-r` shows it, and `Ctrl-r` hides it again.
   This works while editing the password too, and it's hidden again whenever an entry gets opened or closed.
 * **Additional attributes**: The custom fields of an entry, like the "Additional attributes" in KeePassXC's
@@ -123,7 +113,7 @@ but the download links in "Installing" are upstream's.
 
 ## Usage
 ```
-kptui 0.46.0 - Highly secure TUI password manager for KeePass KDBX files (+GUI)
+kptui 0.48.0 - Highly secure TUI password manager for KeePass KDBX files (+GUI)
 Usage: kptui [tui | slim | gui | readme | help | version] [NAME[.toml]]
   NAME[.toml] (default: config) selects configfile ~/.config/kptui/NAME.toml
 ```
@@ -134,7 +124,7 @@ Usage: kptui [tui | slim | gui | readme | help | version] [NAME[.toml]]
 ## Installing
 ### Download static single-binary `kptui` for amd64 Linux
 ```
-wget https://github.com/pepa65/kptui/releases/download/0.46.0/kptui
+wget https://github.com/pepa65/kptui/releases/download/0.48.0/kptui
 sudo mv kptui /usr/local/bin
 sudo chown root:root /usr/local/bin/kptui
 sudo chmod +x /usr/local/bin/kptui
@@ -142,14 +132,14 @@ sudo chmod +x /usr/local/bin/kptui
 
 ### Download static single-binary `kptui` for Android
 ```
-wget -O kptui https://github.com/pepa65/kptui/releases/download/0.46.0/kptui_android
+wget -O kptui https://github.com/pepa65/kptui/releases/download/0.48.0/kptui_android
 sudo chmod +x /usr/local/bin/kptui
 ```
 
 ### Download deb/rpm `kpgui` for amd64 Linux
 ```
-wget https://github.com/pepa65/kptui/releases/download/0.46.0/kpgui_0.46.0-1_amd64.deb
-wget https://github.com/pepa65/kptui/releases/download/0.46.0/kpgui_0.46.0-1.x86_64.rpm
+wget https://github.com/pepa65/kptui/releases/download/0.48.0/kpgui_0.48.0-1_amd64.deb
+wget https://github.com/pepa65/kptui/releases/download/0.48.0/kpgui_0.48.0-1.x86_64.rpm
 ```
 
 ### Install with cargo

@@ -7,15 +7,12 @@ pub fn handle_shortcut(app: &mut App, c: char) {
 	match c {
 		'n' => new_entry(app),
 		'c' => open_settings(app),
+		'g' => crate::groups_page::open(app, false),
 		_ => {}
 	}
 }
 
 fn new_entry(app: &mut App) {
-	if app.group.is_some_and(|group| app.in_recycle_bin.contains(&group)) {
-		app.status = Some("New entries can't go into the Recycle Bin".to_string());
-		return;
-	}
 	// New entries go into the group being browsed.
 	let mut entry = Entry::default();
 	entry.group = app.group;

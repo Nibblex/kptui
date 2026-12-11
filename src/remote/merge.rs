@@ -133,7 +133,8 @@ pub fn merge(base: Option<&Database>, local: &Database, server: &Database) -> (D
 	}
 	// When both sides created a Recycle Bin, the server's one gets what's in both.
 	let created_here = local.recycle_bin.filter(|&id| server.group(id).is_none() && base.is_none_or(|base| base.group(id).is_none()));
-	if let (Some(ours), Some(theirs)) = (created_here, crate::groups::recycle_bin(server))
+	let server_bin = server.recycle_bin.filter(|&id| id != server.root().id() && server.group(id).is_some());
+	if let (Some(ours), Some(theirs)) = (created_here, server_bin)
 		&& ours != theirs
 		&& let Some(group) = merged.group(ours)
 		&& merged.group(theirs).is_some()
@@ -461,7 +462,23 @@ mod tests {
 	}
 
 	fn new_group(db: &mut Database, parent: Option<GroupId>, name: &str) -> GroupId {
-		crate::groups::add_group(db, parent, name).expect("group should be added")
+		let parent = parent.unwrap_or_else(|| db.root().id());
+		let mut parent = db.group_mut(parent).expect("group should exist");
+		let mut group = parent.add_group();
+		group.name = name.to_string();
+		group.id()
+	}
+
+	/// Moves a group to the Recycle Bin, as the Groups page does.
+	fn recycle_group(db: &mut Database, id: GroupId) {
+		let bin = db.ensure_recycle_bin();
+		assert!(db.move_group(id, bin));
+	}
+
+	/// Moves an entry to the Recycle Bin, as the Index does.
+	fn recycle_entry(db: &mut Database, id: EntryId) {
+		let bin = db.ensure_recycle_bin();
+		assert!(db.move_entry(id, bin));
 	}
 
 	/// The paths of all groups, sorted.
@@ -486,7 +503,7 @@ mod tests {
 		let (mut local, mut server) = (base.clone(), base.clone());
 		let new = new_group(&mut local, Some(a), "New");
 		let bank = local.group_mut(new).expect("group should exist").add_entry().id();
-		crate::groups::rename_group(&mut local, b, "Bee").expect("group should be renamed");
+		local.group_mut(b).expect("group should exist").name = "Bee".to_string();
 		assert!(local.move_group(a, b));
 		set(&mut server, id, fields::PASSWORD, "new there");
 		new_group(&mut server, None, "Server");
@@ -545,8 +562,8 @@ mod tests {
 		let (mut base, _, _, id) = setup();
 		let group = new_group(&mut base, None, "Old");
 		let (mut local, mut server) = (base.clone(), base.clone());
-		crate::groups::delete_group(&mut local, group).expect("group should be deleted");
-		crate::groups::delete_entry(&mut local, id).expect("entry should be deleted");
+		recycle_group(&mut local, group);
+		recycle_entry(&mut local, id);
 		set(&mut server, id, fields::NOTES, "changed there");
 
 		let (merged, report) = merge(Some(&base), &local, &server);
@@ -566,8 +583,8 @@ mod tests {
 		let (mut base, _, _, id) = setup();
 		let group = new_group(&mut base, None, "Old");
 		let (mut local, mut server) = (base.clone(), base.clone());
-		crate::groups::delete_entry(&mut local, id).expect("entry should be deleted");
-		crate::groups::delete_group(&mut server, group).expect("group should be deleted");
+		recycle_entry(&mut local, id);
+		recycle_group(&mut server, group);
 		for base in [Some(&base), None] {
 			let (merged, _) = merge(base, &local, &server);
 			assert_eq!(paths(&merged), ["/Recycle Bin", "/Recycle Bin/Old"]);

@@ -1,84 +1,74 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use keepass::Database;
-
-use crate::app::{App, IndexDelete};
-use crate::groups::Deleted;
-use crate::input::command::{handle_shortcut, preview_entry};
-use crate::input::group_edit;
-use crate::input::{secret_pop, secret_push};
 use zeroize::Zeroize;
 
-/// Changes the database and saves it. If saving fails, nothing changes.
-pub(crate) fn persist_change<T>(app: &mut App, change: impl FnOnce(&mut Database) -> anyhow::Result<T>) -> anyhow::Result<T> {
-	let (Some(db), Some(key), Some(path)) = (app.kdbx.as_ref(), app.db_key.as_ref(), app.config.default_database.as_ref()) else {
-		anyhow::bail!("the database is locked");
-	};
-	let mut changed = db.clone();
-	let result = change(&mut changed)?;
-	crate::db::save_database(path, key, &mut changed, &mut [])?;
-	app.entries = crate::db::entries_of(&changed);
-	app.kdbx = Some(changed);
-	app.refresh_filter();
-	Ok(result)
+use crate::app::App;
+use crate::input::command::{handle_shortcut, preview_entry};
+use crate::input::{secret_pop, secret_push};
+
+fn entry_in_bin(app: &App, index: usize) -> bool {
+	app.kdbx.as_ref().is_some_and(|db| {
+		db.recycle_bin
+			.is_some_and(|bin| app.entries.get(index).and_then(|entry| entry.group).is_some_and(|group| db.group_is_within(group, bin)))
+	})
 }
 
-/// Asks to confirm deleting the selected entry or group (Control-D).
-fn start_delete_confirmation(app: &mut App) {
-	let (target, question) = if let Some(index) = app.selected_entry() {
-		let in_bin = app.entries[index].group.is_some_and(|group| app.in_recycle_bin.contains(&group));
-		let question = if in_bin { "Permanently delete this entry?" } else { "Move this entry to the Recycle Bin?" };
-		(IndexDelete::Entry(index), question.to_string())
-	} else if let Some(index) = app.selected_group() {
-		let group = &app.groups[index];
-		let (groups, entries) = crate::groups::contents(&app.groups, &app.entries, group.id);
-		let contents = crate::groups::describe(groups, entries);
-		let question = if !app.in_recycle_bin.contains(&group.id) {
-			format!("Move group {} ({contents}) to the Recycle Bin?", group.name)
-		} else if group.parent.is_none_or(|parent| !app.in_recycle_bin.contains(&parent)) {
-			format!("Permanently delete the Recycle Bin and all it holds ({contents})?")
-		} else {
-			format!("Permanently delete group {} ({contents})?", group.name)
-		};
-		(IndexDelete::Group(group.id), question)
+fn entry_delete_hint(use_bin: bool, in_bin: bool) -> String {
+	let question = if in_bin {
+		"Permanently delete entry?"
+	} else if use_bin {
+		"Move entry to Recycle Bin ([t] Toggle)?"
 	} else {
-		return;
+		"Permanently ([t] Toggle) delete entry?"
 	};
-	app.confirm_index_delete = Some(target);
-	app.status = Some(format!("{question} [y] Confirm and save  [Esc] Cancel"));
+	format!("{question}  [y] Confirm  [Esc] Cancel")
+}
+
+fn start_delete_confirmation(app: &mut App, index: usize) {
+	app.confirm_index_delete = Some(index);
+	app.delete_to_bin = app.kdbx.as_ref().is_some_and(|db| db.recycle_bin_enabled);
+	app.status = Some(entry_delete_hint(app.delete_to_bin, entry_in_bin(app, index)));
 }
 
 fn handle_delete_confirmation(app: &mut App, key: KeyCode) {
-	let target = app.confirm_index_delete.take();
-	app.status = None;
-
-	if let Some(target) = target
-		&& let KeyCode::Char('y') = crate::input::normalize_shortcut(key)
-	{
-		delete(app, target);
-	}
-}
-
-fn delete(app: &mut App, target: IndexDelete) {
-	let row = app.index_state.selected().unwrap_or(0);
-	let (what, result) = match target {
-		IndexDelete::Entry(index) => match app.entries.get(index).and_then(|entry| entry.id) {
-			Some(id) => ("Entry", persist_change(app, |db| crate::groups::delete_entry(db, id))),
-			None => ("Entry", Err(anyhow::anyhow!("the entry hasn't been saved"))),
-		},
-		IndexDelete::Group(id) => ("Group", persist_change(app, |db| crate::groups::delete_group(db, id))),
-	};
-	match result {
-		Ok(deleted) => {
-			// Stay at the same place in the list.
-			if app.row_count() > 0 {
-				app.index_state.select(Some(row.min(app.row_count() - 1)));
-			}
-			app.status = Some(match deleted {
-				Deleted::ToRecycleBin => format!("{what} moved to the Recycle Bin"),
-				Deleted::Permanently => format!("{what} deleted"),
-			});
+	let Some(index) = app.confirm_index_delete else { return };
+	let in_bin = entry_in_bin(app, index);
+	match crate::input::normalize_shortcut(key) {
+		KeyCode::Char('t') if !in_bin => {
+			app.delete_to_bin = !app.delete_to_bin;
+			app.status = Some(entry_delete_hint(app.delete_to_bin, false));
 		}
-		Err(err) => app.status = Some(format!("Failed to delete: {err:#}")),
+		KeyCode::Esc | KeyCode::Char('n') => {
+			app.confirm_index_delete = None;
+			app.status = None;
+		}
+		KeyCode::Char('y') => {
+			app.confirm_index_delete = None;
+			let Some(id) = app.entries.get(index).and_then(|entry| entry.id) else {
+				app.status = Some("Entry has not been saved".into());
+				return;
+			};
+			let use_bin = app.delete_to_bin;
+			let moved = use_bin && !in_bin;
+			app.status = Some(
+				match crate::groups_page::persist_change(app, |db| {
+					if !in_bin {
+						db.recycle_bin_enabled = use_bin;
+					}
+					if moved {
+						let bin = db.ensure_recycle_bin();
+						anyhow::ensure!(db.move_entry(id, bin), "Entry could not be moved");
+					} else {
+						db.entry_mut(id).ok_or_else(|| anyhow::anyhow!("Entry no longer exists"))?.remove();
+					}
+					Ok(())
+				}) {
+					Ok(()) if moved => "Entry moved to Recycle Bin".into(),
+					Ok(()) => "Entry deleted".into(),
+					Err(error) => format!("Delete failed: {error:#}"),
+				},
+			);
+		}
+		_ => {}
 	}
 }
 
@@ -92,11 +82,17 @@ fn move_selection_to(app: &mut App, selected: usize) {
 	app.index_state.select(Some(selected.min(row_count - 1)));
 }
 
-pub fn handle_index_input(app: &mut App, key: KeyEvent) {
-	if app.group_naming.is_some() {
-		group_edit::handle_naming_input(app, key);
-		return;
+fn go_to_parent(app: &mut App) {
+	let Some(current) = app.group else { return };
+	app.group = app.groups.iter().find(|group| group.id == current).and_then(|group| group.parent);
+	app.status = None;
+	app.refresh_filter();
+	if let Some(row) = app.index_groups.iter().position(|&index| app.groups[index].id == current) {
+		app.index_state.select(Some(row));
 	}
+}
+
+pub fn handle_index_input(app: &mut App, key: KeyEvent) {
 	if app.confirm_index_delete.is_some() {
 		handle_delete_confirmation(app, key.code);
 		return;
@@ -105,15 +101,17 @@ pub fn handle_index_input(app: &mut App, key: KeyEvent) {
 	if key.modifiers.contains(KeyModifiers::CONTROL) {
 		if let KeyCode::Char(c) = key.code {
 			app.status = None;
-			match c.to_ascii_lowercase() {
-				'd' => start_delete_confirmation(app),
-				'f' => {
-					app.search_notes = !app.search_notes;
-					app.refresh_filter();
+			if c.eq_ignore_ascii_case(&'d') {
+				if let Some(group) = app.index_state.selected().and_then(|row| app.index_group_at(row)) {
+					crate::groups_page::request_delete_from_index(app, group.id);
+				} else if let Some(index) = app.selected_entry() {
+					start_delete_confirmation(app, index);
 				}
-				'g' => group_edit::start_new(app),
-				'r' => group_edit::start_rename(app),
-				c => handle_shortcut(app, c),
+			} else if c.eq_ignore_ascii_case(&'f') {
+				app.search_notes = !app.search_notes;
+				app.refresh_filter();
+			} else {
+				handle_shortcut(app, c.to_ascii_lowercase());
 			}
 		}
 		return;
@@ -135,37 +133,25 @@ pub fn handle_index_input(app: &mut App, key: KeyEvent) {
 			app.refresh_filter();
 		}
 
-		KeyCode::Enter => {
+		KeyCode::Enter | KeyCode::Right => {
 			app.status = None;
-			match app.selected_group() {
-				Some(group) => app.enter_group(group),
-				None => preview_entry(app),
+			if let Some(group) = app.index_state.selected().and_then(|row| app.index_group_at(row)) {
+				app.group = Some(group.id);
+				app.refresh_filter();
+			} else if key.code == KeyCode::Enter {
+				preview_entry(app);
 			}
 		}
 
-		KeyCode::Right => {
-			if let Some(group) = app.selected_group() {
-				app.status = None;
-				app.enter_group(group);
-			}
-		}
+		KeyCode::Left => go_to_parent(app),
 
-		// With groups, Esc first clears the search, then goes up a level, then quits.
-		KeyCode::Esc if !app.groups.is_empty() && !app.query.is_empty() => {
+		KeyCode::Esc if !app.query.is_empty() => {
 			app.status = None;
 			app.query.zeroize();
 			app.refresh_filter();
 		}
 
-		KeyCode::Esc if app.group.is_some() => {
-			app.status = None;
-			app.leave_group();
-		}
-
-		KeyCode::Left if app.query.is_empty() => {
-			app.status = None;
-			app.leave_group();
-		}
+		KeyCode::Esc if app.group.is_some() => go_to_parent(app),
 
 		KeyCode::Esc => {
 			app.should_quit = true;

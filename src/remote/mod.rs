@@ -503,6 +503,9 @@ fn reload(app: &mut App, db: Database) {
 	app.entries = crate::db::entries_of(&db);
 	app.kdbx = Some(db);
 	app.refresh_filter();
+	if app.screen == Screen::Groups {
+		crate::groups_page::refresh(app);
+	}
 	if app.screen != Screen::Edit {
 		return;
 	}

@@ -3,6 +3,7 @@ mod config;
 mod db;
 mod export;
 mod groups;
+mod groups_page;
 #[cfg(all(feature = "gui", target_os = "linux", target_env = "gnu"))]
 mod gui;
 mod import;
@@ -22,7 +23,7 @@ use zeroize::Zeroizing;
 
 const BIN_NAME: &str = env!("CARGO_BIN_NAME");
 /// The version of this fork (https://github.com/Nibblex/kptui), after the upstream version.
-const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-nibblex.2");
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-nibblex.1");
 const USAGE: &str = concat!("Usage: ", env!("CARGO_BIN_NAME"), " [tui | slim | gui | readme | help | version] [NAME[.toml]]");
 const DOT: &str = "•";
 

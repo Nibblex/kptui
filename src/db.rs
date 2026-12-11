@@ -362,6 +362,8 @@ fn write_to_disk(path: &Path, key: &DatabaseKey, db: &mut Database, version: Dat
 fn write_entry(db: &mut Database, entry: &mut Entry) -> anyhow::Result<()> {
 	match entry.id {
 		Some(id) => {
+			let parent = entry.group.unwrap_or_else(|| db.root().id());
+			anyhow::ensure!(db.move_entry(id, parent), "Entry group no longer exists");
 			let mut e = db.entry_mut(id).context("entry no longer exists in the database")?;
 			apply_fields(&mut e, entry);
 			entry.date_last_modify = e.times.last_modification.map(|dt| dt.strftime("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default();
@@ -380,6 +382,13 @@ fn write_entry(db: &mut Database, entry: &mut Entry) -> anyhow::Result<()> {
 	}
 
 	Ok(())
+}
+
+#[cfg(test)]
+pub fn delete_entry(path: &Path, key: &DatabaseKey, db: &mut Database, id: EntryId) -> anyhow::Result<()> {
+	db.entry_mut(id).context("entry no longer exists in the database")?.remove();
+
+	save_database(path, key, db, &mut [])
 }
 
 fn apply_fields(e: &mut EntryMut<'_>, entry: &Entry) {
@@ -528,7 +537,7 @@ mod tests {
 		let dir = TestDir::new();
 		let database_path = dir.join("groups.kdbx");
 		let password = Zeroizing::new("correct horse".to_string());
-		let (mut database, key, _) = create_database(&database_path, 10, &password, None, crate::config::MIB).expect("database should be created");
+		let (mut database, key, _) = create_database(&database_path, 1, &password, None, crate::config::MIB).expect("database should be created");
 		let group = {
 			let mut root = database.root_mut();
 			let mut group = root.add_group();
@@ -735,11 +744,10 @@ mod tests {
 			let (reopened, _, saved) = unlock_database(&path, &password, None).unwrap();
 			assert_eq!(reopened.config.version, keepass::config::DatabaseVersion::KDB4(minor));
 			assert_eq!(saved.len(), 1);
-			crate::groups::delete_entry(&mut db, entries[0].id.unwrap()).unwrap();
-			save_database(&path, &key, &mut db, &mut []).unwrap();
+			super::delete_entry(&path, &key, &mut db, entries[0].id.unwrap()).unwrap();
 			let (reopened, _, saved) = unlock_database(&path, &password, None).unwrap();
 			assert_eq!(reopened.config.version, keepass::config::DatabaseVersion::KDB4(minor));
-			assert_eq!(saved[0].group, reopened.recycle_bin, "deleting moves to the Recycle Bin");
+			assert!(saved.is_empty());
 		}
 	}
 }

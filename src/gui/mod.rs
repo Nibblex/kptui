@@ -114,7 +114,13 @@ impl Session {
 
 	fn pending_work(&self) -> bool {
 		let app = &self.app;
-		app.pending_unlock || app.pending_kdf_change.is_some() || app.pending_save.is_some() || app.remote.pending || app.remote.retry
+		app.pending_unlock
+			|| app.pending_settings_save.is_some()
+			|| app.pending_kdf_change.is_some()
+			|| app.pending_save.is_some()
+			|| crate::groups_page::pending(app)
+			|| app.remote.pending
+			|| app.remote.retry
 	}
 
 	fn process_pending_work(&mut self) -> bool {
@@ -125,8 +131,12 @@ impl Session {
 			crate::remote::retry(&mut self.app);
 		} else if self.app.pending_unlock {
 			crate::input::login::attempt_unlock(&mut self.app);
+		} else if self.app.pending_settings_save.is_some() {
+			crate::input::settings::process_settings_save(&mut self.app);
 		} else if self.app.pending_kdf_change.is_some() {
 			crate::input::settings::process_kdf_change(&mut self.app);
+		} else if crate::groups_page::pending(&self.app) {
+			crate::groups_page::process_pending(&mut self.app);
 		} else if self.app.pending_save.is_some() {
 			process_pending_save(&mut self.app);
 		} else {
@@ -255,14 +265,30 @@ impl Session {
 					return SelectionChange::Clear;
 				}
 			}
-			Input::Press { button, x, y, time } if self.app.screen == Screen::Index && !self.app.index_prompt() => match button {
+			Input::Press { button: 1, x, y, time } if self.app.screen == Screen::Groups => {
+				let group = self.viewport.row_at(x, y).and_then(|row| crate::groups_page::click_row(&mut self.app, row));
+				let open = double_click(&mut self.last_click, group.map(ClickTarget::Group), time);
+				if group.is_some() {
+					self.app.last_activity = Instant::now();
+					self.app.status = None;
+					if open {
+						app::handle_key(&mut self.app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+					}
+					self.redraw = true;
+				}
+			}
+			Input::Press { button, x, y, time } if self.app.screen == Screen::Index && self.app.confirm_index_delete.is_none() => match button {
 				1 => {
 					let first_row = usize::from(SEARCH_HEIGHT + header_height(self.app.slim_mode));
 					let row = self.viewport.row_at(x, y).and_then(|row| row.checked_sub(first_row));
 					let selected = row.filter(|&row| row < self.app.index_page_size).map(|row| self.app.index_state.offset() + row);
-					let click = selected.filter(|&row| row < self.app.row_count()).map(|row| match self.app.group_rows.get(row) {
-						Some(&group) => (row, ClickTarget::Group(group)),
-						None => (row, ClickTarget::Entry(self.app.filtered[row - self.app.group_rows.len()])),
+					let click = selected.and_then(|row| {
+						let target = if let Some(group) = self.app.index_group_at(row) {
+							ClickTarget::Group(Some(group.id))
+						} else {
+							ClickTarget::Entry(self.app.index_entry_at(row)?)
+						};
+						Some((row, target))
 					});
 					let open = double_click(&mut self.last_click, click.map(|(_, target)| target), time);
 					if let Some((row, _)) = click {
@@ -423,7 +449,7 @@ impl ReadonlySelection {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClickTarget {
 	Entry(usize),
-	Group(usize),
+	Group(Option<keepass::db::GroupId>),
 	Readonly(ReadonlyTarget),
 }
 
@@ -631,14 +657,15 @@ mod tests {
 		let area = Rect::new(0, 0, GRID.width, GRID.height);
 		let hit = |column, row| field_at_position(area, false, false, column, row);
 		assert_eq!(hit(0.0, 0), None);
-		for field in 0..6 {
+		// Name, Group, User, Password, URL, TOTP and Attributes, then Notes.
+		for field in 0..7 {
 			assert_eq!(hit(0.0, field as u16 + 1), Some((field, true)));
 			assert_eq!(hit(20.0, field as u16 + 1), Some((field, false)));
 		}
-		assert_eq!(hit(0.0, 7), Some((6, true)));
-		assert_eq!(hit(20.0, 7), Some((6, false)));
-		assert_eq!(hit(0.0, 8), Some((6, false)));
-		assert_eq!(hit(0.0, GRID.height - 2), Some((6, false)));
+		assert_eq!(hit(0.0, 8), Some((7, true)));
+		assert_eq!(hit(20.0, 8), Some((7, false)));
+		assert_eq!(hit(0.0, 9), Some((7, false)));
+		assert_eq!(hit(0.0, GRID.height - 2), Some((7, false)));
 		assert_eq!(hit(0.0, GRID.height - 1), None);
 	}
 

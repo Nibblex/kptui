@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -36,6 +35,7 @@ pub enum Screen {
 	Index,
 	Edit,
 	Settings,
+	Groups,
 }
 
 #[derive(PartialEq, Eq)]
@@ -72,14 +72,6 @@ pub enum AttributeEdit {
 	Value(usize),
 }
 
-/// What's waiting on the Index for its deletion to be confirmed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IndexDelete {
-	/// An entry, as an index into `entries`.
-	Entry(usize),
-	Group(GroupId),
-}
-
 pub struct TotpCache {
 	pub code: Zeroizing<String>,
 	pub next: Zeroizing<String>,
@@ -106,9 +98,8 @@ pub struct App {
 	pub max_len: usize,
 	pub index_state: TableState,
 	pub index_page_size: usize,
-	pub confirm_index_delete: Option<IndexDelete>,
-	/// The name being typed on the Index for a new group, or for renaming one.
-	pub group_naming: Option<crate::input::group_edit::GroupNaming>,
+	pub confirm_index_delete: Option<usize>,
+	pub delete_to_bin: bool,
 	pub edit_state: ListState,
 	pub edit_entry: Option<Entry>,
 	pub edit_original: Option<Entry>,
@@ -119,6 +110,7 @@ pub struct App {
 	pub pending_save: Option<keepass::config::DatabaseVersion>,
 	pub pending_unlock: bool,
 	pub pending_kdf_change: Option<KdfChange>,
+	pub pending_settings_save: Option<crate::input::settings::SettingsSave>,
 	pub confirm_delete: bool,
 	pub confirm_exit: bool,
 	/// Whether the password of the open entry is shown (Control-R), instead of dots.
@@ -133,16 +125,14 @@ pub struct App {
 	pub show_protected: bool,
 	pub confirm_attribute_delete: bool,
 	pub entries: Vec<Entry>,
-	/// The entries on the Index, below `group_rows`.
+	/// The entries on the Index.
 	pub filtered: Vec<usize>,
+	pub index_groups: Vec<usize>,
 	/// All groups below the root group.
 	pub groups: Vec<GroupInfo>,
+	pub group_page: crate::groups_page::GroupPage,
 	/// The group being browsed (`None`: the root group).
 	pub group: Option<GroupId>,
-	/// The subgroups on the Index, above the entries, as indices into `groups`.
-	pub group_rows: Vec<usize>,
-	/// The Recycle Bin and the groups in it. Searching leaves their entries out.
-	pub in_recycle_bin: HashSet<GroupId>,
 	pub kdbx: Option<Database>,
 	pub db_key: Option<DatabaseKey>,
 	pub theme: Theme,
@@ -191,8 +181,15 @@ impl App {
 		!self.config.clear_tmux.is_zero() && crate::tmux::available()
 	}
 
+	pub(crate) fn recycle_bin_scope(&self) -> Option<(&Database, GroupId)> {
+		let db = self.kdbx.as_ref()?;
+		let bin = db.recycle_bin?;
+		db.group_is_within(self.group?, bin).then_some((db, bin))
+	}
+
 	fn compute_filtered(&self) -> Vec<usize> {
 		let query = Zeroizing::new(self.query.to_lowercase());
+		let recycle_bin_scope = self.recycle_bin_scope();
 
 		let mut indices: Vec<usize> = self
 			.entries
@@ -202,8 +199,9 @@ impl App {
 				if query.is_empty() {
 					return entry.group == self.group;
 				}
-				// Like in KeePassXC, what's in the Recycle Bin doesn't show up in searches.
-				if entry.group.is_some_and(|group| self.in_recycle_bin.contains(&group)) {
+				if let Some((db, bin)) = recycle_bin_scope
+					&& !entry.group.is_some_and(|group| db.group_is_within(group, bin))
+				{
 					return false;
 				}
 				Zeroizing::new(entry.name.to_lowercase()).contains(query.as_str())
@@ -229,83 +227,45 @@ impl App {
 		if self.group.is_some_and(|id| !self.groups.iter().any(|group| group.id == id)) {
 			self.group = None;
 		}
-		self.in_recycle_bin = self
-			.kdbx
-			.as_ref()
-			.and_then(crate::groups::recycle_bin)
-			.map(|bin| crate::groups::subtree(&self.groups, bin))
-			.unwrap_or_default();
-		// Searching covers all groups, so subgroups only show when browsing.
-		self.group_rows = if self.query.is_empty() { crate::groups::children(&self.groups, self.group) } else { Vec::new() };
+
+		self.index_groups = if self.query.is_empty() { crate::groups::children(&self.groups, self.group) } else { Vec::new() };
 		self.filtered = self.compute_filtered();
 
 		let count = self.row_count();
 		self.index_state.select(if count == 0 { None } else { Some(0) });
 	}
 
-	/// The number of rows on the Index: subgroups, then entries.
+	/// The number of child groups and matching entries on the Index.
 	pub fn row_count(&self) -> usize {
-		self.group_rows.len() + self.filtered.len()
+		self.index_groups.len() + self.filtered.len()
 	}
 
-	/// The group on the selected Index row, as an index into `groups`.
-	pub fn selected_group(&self) -> Option<usize> {
-		self.group_rows.get(self.index_state.selected()?).copied()
+	pub fn index_group_at(&self, row: usize) -> Option<&GroupInfo> {
+		self.index_groups.get(row).and_then(|&index| self.groups.get(index))
+	}
+
+	pub fn index_entry_at(&self, row: usize) -> Option<usize> {
+		self.filtered.get(row.checked_sub(self.index_groups.len())?).copied()
 	}
 
 	/// The entry on the selected Index row, as an index into `entries`.
 	pub fn selected_entry(&self) -> Option<usize> {
-		let row = self.index_state.selected()?.checked_sub(self.group_rows.len())?;
-		self.filtered.get(row).copied()
+		self.index_entry_at(self.index_state.selected()?)
 	}
 
 	/// The Index row showing an entry.
 	pub fn row_of_entry(&self, entry: usize) -> Option<usize> {
-		self.filtered.iter().position(|&index| index == entry).map(|position| position + self.group_rows.len())
-	}
-
-	/// Whether something on the Index is waiting for an answer: a deletion to
-	/// confirm, or the name of a group.
-	#[cfg(all(feature = "gui", target_os = "linux", target_env = "gnu"))]
-	pub fn index_prompt(&self) -> bool {
-		self.confirm_index_delete.is_some() || self.group_naming.is_some()
-	}
-
-	/// Selects the row of a group, when it's on the Index.
-	pub fn select_group(&mut self, id: GroupId) {
-		if let Some(row) = self.group_rows.iter().position(|&index| self.groups[index].id == id) {
-			self.index_state.select(Some(row));
-		}
+		self.filtered.iter().position(|&index| index == entry).map(|row| self.index_groups.len() + row)
 	}
 
 	/// The path of a group, like `/Internet/Email`.
 	pub fn group_path(&self, group: Option<GroupId>) -> String {
 		crate::groups::path(&self.groups, group)
 	}
-
-	/// Starts browsing a group (an index into `groups`).
-	pub fn enter_group(&mut self, index: usize) {
-		if let Some(group) = self.groups.get(index) {
-			self.group = Some(group.id);
-			self.refresh_filter();
-		}
-	}
-
-	/// Goes up to the parent group, selecting the group it came from.
-	/// Returns false in the root group.
-	pub fn leave_group(&mut self) -> bool {
-		let Some(current) = self.group else {
-			return false;
-		};
-		self.group = self.groups.iter().find(|group| group.id == current).and_then(|group| group.parent);
-		self.refresh_filter();
-		self.select_group(current);
-		true
-	}
 }
 
 pub fn maybe_auto_exit(app: &mut App) {
-	if !matches!(app.screen, Screen::Index | Screen::Edit | Screen::Settings) {
+	if !matches!(app.screen, Screen::Index | Screen::Edit | Screen::Settings | Screen::Groups) {
 		return;
 	}
 
@@ -376,7 +336,7 @@ fn new_app(slim_mode: bool, password: Zeroizing<String>) -> anyhow::Result<App> 
 		index_state: TableState::default().with_selected(Some(0)),
 		index_page_size: 1,
 		confirm_index_delete: None,
-		group_naming: None,
+		delete_to_bin: false,
 		edit_state: ListState::default(),
 		edit_entry: None,
 		edit_original: None,
@@ -387,6 +347,7 @@ fn new_app(slim_mode: bool, password: Zeroizing<String>) -> anyhow::Result<App> 
 		pending_save: None,
 		pending_unlock: false,
 		pending_kdf_change: None,
+		pending_settings_save: None,
 		confirm_delete: false,
 		confirm_exit: false,
 		show_password: false,
@@ -398,10 +359,10 @@ fn new_app(slim_mode: bool, password: Zeroizing<String>) -> anyhow::Result<App> 
 		confirm_attribute_delete: false,
 		entries: Vec::new(),
 		filtered: Vec::new(),
+		index_groups: Vec::new(),
 		groups: Vec::new(),
+		group_page: Default::default(),
 		group: None,
-		group_rows: Vec::new(),
-		in_recycle_bin: HashSet::new(),
 		kdbx: None,
 		db_key: None,
 		creating_database: false,
@@ -456,6 +417,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<EditView> {
 		Screen::Index => draw_index(frame, app),
 		Screen::Edit => return draw_edit(frame, app),
 		Screen::Settings => return draw_settings(frame, app),
+		Screen::Groups => crate::groups_page::draw(frame, app),
 	}
 	None
 }
@@ -467,6 +429,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
 		Screen::Index => handle_index_input(app, key),
 		Screen::Edit => handle_edit_input(app, key),
 		Screen::Settings => handle_settings_input(app, key),
+		Screen::Groups => crate::groups_page::handle(app, key),
 	}
 	crate::remote::note_writes(app);
 }
@@ -510,8 +473,18 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, slim_mode: boo
 			crate::remote::note_writes(&mut app);
 			continue;
 		}
+		if app.pending_settings_save.is_some() {
+			crate::input::settings::process_settings_save(&mut app);
+			crate::remote::note_writes(&mut app);
+			continue;
+		}
 		if app.pending_kdf_change.is_some() {
 			crate::input::settings::process_kdf_change(&mut app);
+			crate::remote::note_writes(&mut app);
+			continue;
+		}
+		if crate::groups_page::pending(&app) {
+			crate::groups_page::process_pending(&mut app);
 			crate::remote::note_writes(&mut app);
 			continue;
 		}

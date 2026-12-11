@@ -200,7 +200,7 @@ mod tests {
 		let mut entry = crate::db::Entry::default();
 		entry.password = "KPTUI_TEST_HIDDEN_PASSWORD".to_string();
 		app.edit_entry = Some(entry);
-		app.edit_state.select(Some(2));
+		app.edit_state.select(Some(3));
 		assert!(!app.show_password);
 		crate::app::handle_key(&mut app, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
 		assert!(app.status.as_deref().unwrap().contains("copied to tmux"));
