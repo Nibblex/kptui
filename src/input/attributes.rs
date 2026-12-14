@@ -2,6 +2,9 @@
 //! a value, which can be protected, like in KeePassXC's Advanced section.
 //!
 //! Changes go into the open entry, and get saved with it (Control-S).
+//!
+//! This fork adds: Control-R shows or hides protected values, Control-C copies
+//! the selected value to tmux, and Control-S saves the entry from here.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use zeroize::Zeroize;
@@ -16,6 +19,7 @@ pub fn open(app: &mut App) {
 	app.attributes_open = true;
 	app.attribute_state.select((count > 0).then_some(0));
 	app.attribute_scroll = 0;
+	app.attribute_label_rows.clear();
 	app.show_protected = false;
 	app.status = None;
 	stop_editing(app);
@@ -32,6 +36,7 @@ pub fn close(app: &mut App) {
 /// the panel's, as closing the panel happens when an entry gets opened, too.
 fn stop_editing(app: &mut App) {
 	if app.attribute_edit.take().is_some() {
+		app.attribute_scroll = usize::MAX;
 		app.editing_field = false;
 		app.field_editor = None;
 	}
@@ -62,33 +67,33 @@ pub fn handle_attributes_input(app: &mut App, key: KeyEvent) {
 	}
 
 	app.status = None;
-	if key.modifiers.contains(KeyModifiers::CONTROL) {
-		if let KeyCode::Char(c) = key.code {
-			match c.to_ascii_lowercase() {
-				'n' => start_editing(app, AttributeEdit::Name(None)),
-				'e' => {
-					if let Some(index) = selected(app) {
-						start_editing(app, AttributeEdit::Name(Some(index)));
-					}
-				}
-				'p' => toggle_protection(app),
-				'c' if app.tmux_copy() => copy_selected(app),
-				'r' => app.show_protected = !app.show_protected,
-				'd' => {
-					if let Some(index) = selected(app) {
-						app.confirm_attribute_delete = true;
-						app.status = Some(format!("Delete \"{}\"? [y] Confirm  [any other key] Cancel", attributes(app)[index].name));
-					}
-				}
-				's' => crate::input::edit::request_save(app),
-				_ => {}
-			}
+	let code = crate::input::normalize_shortcut(key.code);
+	// Control-N and Control-D work like N and D.
+	if key.modifiers.contains(KeyModifiers::CONTROL) && !matches!(code, KeyCode::Char('n' | 'd')) {
+		match code {
+			KeyCode::Char('r') => app.show_protected = !app.show_protected,
+			KeyCode::Char('c') if app.tmux_copy() => copy_selected(app),
+			KeyCode::Char('s') => crate::input::edit::request_save(app),
+			_ => {}
 		}
 		return;
 	}
 
 	let count = attributes(app).len();
-	match key.code {
+	match code {
+		KeyCode::Char('n') => start_editing(app, AttributeEdit::Name(None)),
+		KeyCode::Char('r') => {
+			if let Some(index) = selected(app) {
+				start_editing(app, AttributeEdit::Name(Some(index)));
+			}
+		}
+		KeyCode::Char('p') => toggle_protection(app),
+		KeyCode::Char('d') => {
+			if let Some(index) = selected(app) {
+				app.confirm_attribute_delete = true;
+				app.status = Some(format!("Delete \"{}\"? [y] Confirm  [Esc] Cancel", attributes(app)[index].name));
+			}
+		}
 		KeyCode::Esc => close(app),
 		KeyCode::Enter => {
 			if let Some(index) = selected(app) {
@@ -103,12 +108,20 @@ pub fn handle_attributes_input(app: &mut App, key: KeyEvent) {
 				KeyCode::Home => 0,
 				_ => count - 1,
 			};
-			app.attribute_state.select(Some(next));
-			app.attribute_scroll = 0;
+			select(app, next);
 		}
 		KeyCode::PageDown => app.attribute_scroll = app.attribute_scroll.saturating_add(1),
 		KeyCode::PageUp => app.attribute_scroll = app.attribute_scroll.saturating_sub(1),
 		_ => {}
+	}
+}
+
+pub(crate) fn select(app: &mut App, index: usize) {
+	if app.attribute_state.selected() != Some(index) {
+		app.attribute_state.select(Some(index));
+		if !app.attribute_label_rows.iter().any(|&(_, visible)| visible == index) {
+			app.attribute_scroll = usize::MAX;
+		}
 	}
 }
 
@@ -145,6 +158,27 @@ fn handle_editor_input(app: &mut App, key: KeyEvent) {
 		}
 		EditAction::Accept => commit(app),
 	}
+}
+
+/// Copies the selected value to a tmux paste buffer, like Control-C on an entry.
+fn copy_selected(app: &mut App) {
+	let Some(index) = selected(app) else {
+		return;
+	};
+	let Some(attribute) = app.edit_entry.as_ref().and_then(|entry| entry.attributes.get(index)) else {
+		return;
+	};
+	if attribute.value.is_empty() {
+		app.status = Some(format!("{} is empty, nothing copied", attribute.name));
+		return;
+	}
+	let clear_after = app.config.clear_tmux;
+	let result = app.tmux_buffer.copy(&attribute.value, clear_after);
+	let name = &attribute.name;
+	app.status = Some(match result {
+		Ok(()) => format!("{name} copied to tmux; expires in {}s", clear_after.as_secs()),
+		Err(error) => format!("{name} not copied: {error:#}"),
+	});
 }
 
 fn commit(app: &mut App) {
@@ -222,27 +256,6 @@ fn check_name(name: &str, attributes: &[Attribute], target: Option<usize>) -> Re
 	Ok(name.to_string())
 }
 
-/// Copies the selected value to a tmux paste buffer, like Control-C on an entry.
-fn copy_selected(app: &mut App) {
-	let Some(index) = selected(app) else {
-		return;
-	};
-	let Some(attribute) = app.edit_entry.as_ref().and_then(|entry| entry.attributes.get(index)) else {
-		return;
-	};
-	if attribute.value.is_empty() {
-		app.status = Some(format!("{} is empty, nothing copied", attribute.name));
-		return;
-	}
-	let clear_after = app.config.clear_tmux;
-	let result = app.tmux_buffer.copy(&attribute.value, clear_after);
-	let name = &attribute.name;
-	app.status = Some(match result {
-		Ok(()) => format!("{name} copied to tmux; expires in {}s", clear_after.as_secs()),
-		Err(error) => format!("{name} not copied: {error:#}"),
-	});
-}
-
 fn toggle_protection(app: &mut App) {
 	let Some(index) = selected(app) else {
 		return;
@@ -265,13 +278,45 @@ fn delete_selected(app: &mut App) {
 	entry.attributes.remove(index);
 	let count = entry.attributes.len();
 	app.attribute_state.select(if count == 0 { None } else { Some(index.min(count - 1)) });
-	app.attribute_scroll = 0;
+	app.attribute_scroll = usize::MAX;
 }
 
 #[cfg(test)]
 mod tests {
 	use super::check_name;
 	use crate::db::Attribute;
+
+	/// What this fork adds: Control-R shows protected values (and doesn't rename,
+	/// R does), also while editing one, and Control-S saves the entry.
+	#[test]
+	fn control_r_shows_protected_values_and_control_s_saves() {
+		use crate::app::AttributeEdit;
+		use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+		let mut app = crate::app::start(false, zeroize::Zeroizing::new(String::new()));
+		let mut entry = crate::db::Entry::default();
+		entry.attributes = vec![Attribute { name: "PIN".to_string(), value: "1234".to_string(), protected: true }];
+		app.edit_entry = Some(entry);
+		app.screen = crate::app::Screen::Edit;
+		super::open(&mut app);
+		let mut press = |code, modifiers| super::handle_attributes_input(&mut app, KeyEvent::new(code, modifiers));
+		press(KeyCode::Char('r'), KeyModifiers::CONTROL);
+		press(KeyCode::Enter, KeyModifiers::NONE);
+		press(KeyCode::Char('r'), KeyModifiers::CONTROL);
+		press(KeyCode::Esc, KeyModifiers::NONE);
+		press(KeyCode::Char('c'), KeyModifiers::CONTROL);
+		assert!(!app.show_protected, "shown, then hidden again while editing the value");
+		assert!(app.attribute_edit.is_none() && app.status.is_none(), "without tmux, Control-C does nothing");
+
+		super::handle_attributes_input(&mut app, KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+		assert!(app.show_protected && app.attribute_edit.is_none());
+		super::handle_attributes_input(&mut app, KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+		assert!(matches!(app.attribute_edit, Some(AttributeEdit::Name(Some(0)))), "R renames");
+		super::handle_attributes_input(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+		super::handle_attributes_input(&mut app, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+		assert!(app.pending_save.is_some());
+		super::close(&mut app);
+		assert!(!app.show_protected, "hidden again when leaving");
+	}
 
 	#[test]
 	fn names_must_be_new_and_not_standard_fields() {

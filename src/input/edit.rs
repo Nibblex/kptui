@@ -9,15 +9,14 @@ use crate::db::{parse_totp_edit_value, save_database_as, totp_edit_value};
 use crate::input::command::preview_entry;
 use crate::input::fieldedit::{EditAction, FieldEditor};
 
-const FIELD_COUNT: usize = 8;
 const GROUP_INDEX: usize = 1;
 const NAME_INDEX: usize = 0;
 const USER_INDEX: usize = 2;
 const PASSWORD_INDEX: usize = 3;
 const URL_INDEX: usize = 4;
 const TOTP_INDEX: usize = 5;
-const ATTRIBUTES_INDEX: usize = 6;
-const NOTES_INDEX: usize = 7;
+pub(crate) const ATTRIBUTES_INDEX: usize = 6;
+pub(crate) const NOTES_INDEX: usize = 7;
 
 fn is_reveal_key(key: &KeyEvent) -> bool {
 	matches!(key.code, KeyCode::Char('r' | 'R')) && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -28,7 +27,6 @@ pub fn handle_edit_input(app: &mut App, key: KeyEvent) {
 		crate::input::attributes::handle_attributes_input(app, key);
 		return;
 	}
-
 	if app.editing_field {
 		// Control-R shows or hides the password while editing it, too.
 		if is_reveal_key(&key) && app.edit_state.selected() == Some(PASSWORD_INDEX) {
@@ -73,7 +71,7 @@ pub fn handle_edit_input(app: &mut App, key: KeyEvent) {
 }
 
 fn copy_selected_field(app: &mut App) {
-	let selected = app.edit_state.selected().unwrap_or(0);
+	let Some(selected) = app.edit_state.selected().filter(|&field| app.entry_field_visible(field)) else { return };
 	let Some(entry) = app.edit_entry.as_ref() else { return };
 	if selected == TOTP_INDEX && app.totp_cache.as_ref().is_none_or(|cache| cache.expires <= Instant::now()) {
 		app.totp_cache =
@@ -99,13 +97,18 @@ fn copy_selected_field(app: &mut App) {
 }
 
 fn move_selection(app: &mut App, delta: i32) {
-	let current = app.edit_state.selected().unwrap_or(0) as i32;
-	let next = (current + delta).rem_euclid(FIELD_COUNT as i32) as usize;
-	app.edit_state.select(Some(next));
+	let fields: Vec<_> = app.visible_entry_fields().collect();
+	let next = app
+		.edit_state
+		.selected()
+		.and_then(|selected| fields.iter().position(|&field| field == selected))
+		.map_or(0, |row| (row as i32 + delta).rem_euclid(fields.len() as i32) as usize);
+	let next = fields.get(next).copied();
+	app.edit_state.select(next);
 }
 
 fn start_editing_field(app: &mut App) {
-	let selected = app.edit_state.selected().unwrap_or(0);
+	let Some(selected) = app.edit_state.selected().filter(|&field| app.entry_field_visible(field)) else { return };
 
 	let Some(entry) = app.edit_entry.as_ref() else {
 		return;
@@ -269,6 +272,7 @@ pub(crate) fn request_save(app: &mut App) {
 }
 
 pub(crate) fn reset_edit_state(app: &mut App) {
+	crate::input::attributes::close(app);
 	app.edit_entry = None;
 	app.edit_original = None;
 	app.edit_target = None;
@@ -280,7 +284,6 @@ pub(crate) fn reset_edit_state(app: &mut App) {
 	app.screen = Screen::Index;
 	app.totp_cache = None;
 	app.show_password = false;
-	crate::input::attributes::close(app);
 }
 
 pub(crate) fn process_pending_save(app: &mut App) {

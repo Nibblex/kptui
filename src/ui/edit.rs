@@ -13,7 +13,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, TotpCache};
 use crate::db::current_totp_code;
-use crate::input::fieldview::{cursor_position, wrap_ranges};
+use crate::input::fieldview::{cursor_position, wrap_at_edge, wrap_ranges};
 use crate::util::wrap_help_items;
 
 const NAME_INDEX: usize = 0;
@@ -22,8 +22,7 @@ const USER_INDEX: usize = 2;
 const PASSWORD_INDEX: usize = 3;
 const URL_INDEX: usize = 4;
 const TOTP_INDEX: usize = 5;
-const ATTRIBUTES_INDEX: usize = 6;
-const NOTES_INDEX: usize = 7;
+use crate::input::edit::{ATTRIBUTES_INDEX, NOTES_INDEX};
 
 /// The Control-R hint. "Show" and "Hide" have the same width, so the help
 /// lines wrap the same either way.
@@ -35,13 +34,15 @@ fn reveal_item(slim_mode: bool, show_password: bool) -> &'static str {
 	}
 }
 
-fn nav_help_items(slim_mode: bool, show_password: bool, tmux_copy: bool) -> Vec<&'static str> {
-	let reveal = reveal_item(slim_mode, show_password);
+fn nav_help_items(slim_mode: bool, password: Option<bool>, tmux_copy: bool) -> Vec<&'static str> {
 	let mut items = if slim_mode {
-		vec!["[PgUpDn]", "[Enter]", reveal, "[^s]", "[Esc]"]
+		vec!["[PgUpDn]", "[Enter]", "[^s]", "[Esc]"]
 	} else {
-		vec!["[PgUpDn] Scroll notes", "[Enter] Edit", reveal, "[^s] Save", "[Esc] Close"]
+		vec!["[PgUpDn] Scroll", "[Enter] Edit", "[^s] Save", "[Esc] Close"]
 	};
+	if let Some(shown) = password {
+		items.insert(2, reveal_item(slim_mode, shown));
+	}
 	if tmux_copy {
 		items.insert(2, if slim_mode { "[^c]" } else { "[^c] Copy" });
 	}
@@ -65,7 +66,7 @@ fn field_help_items(slim_mode: bool, multiline: bool, password: Option<bool>) ->
 /// Hides a password behind the same dots as on the login screen. Every
 /// character becomes as many dots as it is wide, so the cursor and the visible
 /// part of the field editor line up just like with the password itself.
-fn masked(text: &str) -> String {
+pub(super) fn masked(text: &str) -> String {
 	text.graphemes(true).map(|cluster| crate::DOT.repeat(cluster.width())).collect()
 }
 
@@ -76,17 +77,23 @@ fn split_edit_area(area: Rect, help_line_count: usize) -> (Rect, Rect) {
 }
 
 #[cfg(all(feature = "gui", target_os = "linux", target_env = "gnu"))]
-pub(crate) fn field_at_position(area: Rect, slim_mode: bool, tmux_copy: bool, column: f64, row: u16) -> Option<(usize, bool)> {
+pub(crate) fn field_at_position(area: Rect, app: &App, column: f64, row: u16) -> Option<(usize, bool)> {
 	// The help wraps the same whether the password is shown (see `reveal_item`).
-	let help_lines = wrap_help_items(&nav_help_items(slim_mode, false, tmux_copy), area.width);
+	let help_lines = wrap_help_items(&nav_help_items(app.slim_mode, app.entry_field_visible(PASSWORD_INDEX).then_some(false), app.tmux_copy()), area.width);
 	let (body, _) = split_edit_area(area, help_lines.len());
 	let inner = body.inner(Margin { horizontal: 0, vertical: 1 });
-	let field = usize::from(row.checked_sub(inner.y)?).min(NOTES_INDEX);
+	let visual_row = usize::from(row.checked_sub(inner.y)?);
 	if row >= body.bottom() || !(f64::from(inner.x)..f64::from(inner.right())).contains(&column) {
 		return None;
 	}
-	let label_end = if field == NOTES_INDEX { inner.x.saturating_add("Notes:".width() as u16) } else { value_area(inner, field).x };
-	let on_label = row == inner.y.saturating_add(field as u16) && column < f64::from(label_end);
+	let group_row = app.visible_entry_fields().nth(visual_row);
+	let field = group_row.or_else(|| app.entry_field_visible(NOTES_INDEX).then_some(NOTES_INDEX))?;
+	let label_end = if field == NOTES_INDEX {
+		inner.x.saturating_add("Notes:".width() as u16)
+	} else {
+		value_area(inner, field, visual_row).x
+	};
+	let on_label = group_row.is_some() && column < f64::from(label_end);
 	Some((field, on_label))
 }
 
@@ -175,7 +182,7 @@ fn selection_rect(area: Rect, row: u16, text: &str, visible: &Range<usize>, sele
 	(col < right).then(|| Rect::new(area.x + col as u16, area.y + row, (right - col) as u16, 1))
 }
 
-fn value_area(inner: Rect, field: usize) -> Rect {
+fn value_area(inner: Rect, field: usize, row: usize) -> Rect {
 	let label = match field {
 		NAME_INDEX => "Name: ",
 		GROUP_INDEX => "Group: ",
@@ -189,19 +196,20 @@ fn value_area(inner: Rect, field: usize) -> Rect {
 	let offset = label.width() as u16;
 	Rect {
 		x: inner.x.saturating_add(offset),
-		y: inner.y.saturating_add(field as u16),
+		y: inner.y.saturating_add(row as u16),
 		width: inner.width.saturating_sub(offset),
 		height: 1,
 	}
 }
 
-fn notes_area(body: Rect, inner: Rect) -> Rect {
-	let y = inner.y.saturating_add(NOTES_INDEX as u16 + 1);
+fn notes_area(body: Rect, inner: Rect, row: usize) -> Rect {
+	let y = inner.y.saturating_add(row as u16 + 1);
 	Rect { x: inner.x, y, width: inner.width, height: body.bottom().saturating_sub(y) }
 }
 
 #[cfg(all(feature = "gui", target_os = "linux", target_env = "gnu"))]
 pub(crate) fn readonly_view<'a>(area: Rect, app: &'a App, field: usize, selection: Option<&Range<usize>>) -> Option<(EditView, &'a str)> {
+	let row = app.visible_entry_fields().position(|visible| visible == field)?;
 	let entry = app.edit_entry.as_ref()?;
 	let text = match field {
 		NAME_INDEX => entry.name.as_str(),
@@ -218,17 +226,20 @@ pub(crate) fn readonly_view<'a>(area: Rect, app: &'a App, field: usize, selectio
 		return None;
 	}
 
-	let help_lines = wrap_help_items(&nav_help_items(app.slim_mode, app.show_password, app.tmux_copy()), area.width);
+	let help_lines = wrap_help_items(
+		&nav_help_items(app.slim_mode, app.entry_field_visible(PASSWORD_INDEX).then_some(app.show_password), app.tmux_copy()),
+		area.width,
+	);
 	let (body, _) = split_edit_area(area, help_lines.len());
 	let inner = body.inner(Margin { horizontal: 0, vertical: 1 });
 	let view = if field == NOTES_INDEX {
-		let area = notes_area(body, inner);
-		let ranges = wrap_ranges(text, area.width.saturating_sub(1) as usize);
+		let area = notes_area(body, inner, row);
+		let ranges = wrap_at_edge(text, usize::from(area.width));
 		let height = usize::from(area.height);
 		let scroll = app.field_editor_scroll.min(ranges.len().saturating_sub(height));
 		EditView::new(area, ranges.into_iter().skip(scroll).take(height), text, selection)
 	} else {
-		let area = value_area(inner, field);
+		let area = value_area(inner, field, row);
 		let mut width = 0;
 		let mut end = 0;
 		for cluster in text.graphemes(true) {
@@ -266,7 +277,24 @@ fn compact_field<'a>(
 	ListItem::new(Line::from(line))
 }
 
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct TerminalNotes {
+	pub tails: Vec<(u16, u16)>,
+	pub wraps: Vec<(u16, Range<usize>)>,
+}
+
+impl TerminalNotes {
+	pub fn clear(&mut self) {
+		self.tails.clear();
+		self.wraps.clear();
+	}
+}
+
 pub fn draw_edit(frame: &mut Frame, app: &mut App) -> Option<EditView> {
+	draw_edit_with_terminal_notes(frame, app, None)
+}
+
+pub(crate) fn draw_edit_with_terminal_notes(frame: &mut Frame, app: &mut App, terminal_notes: Option<&mut TerminalNotes>) -> Option<EditView> {
 	if app.attributes_open {
 		return super::attributes::draw_attributes(frame, app);
 	}
@@ -284,8 +312,8 @@ pub fn draw_edit(frame: &mut Frame, app: &mut App) -> Option<EditView> {
 	let password_is_set = !password.is_empty();
 	let is_new_entry = app.edit_target.is_none();
 	let editing_field = app.editing_field;
-	let selected = app.edit_state.selected().unwrap_or(0);
-	let totp_active = !(editing_field && selected == TOTP_INDEX);
+	let selected = app.edit_state.selected().unwrap_or(usize::MAX);
+	let totp_active = app.entry_field_visible(TOTP_INDEX) && !(editing_field && selected == TOTP_INDEX);
 	if totp_active && app.totp_cache.as_ref().is_none_or(|c| c.expires <= Instant::now()) {
 		app.totp_cache = current_totp_code(totp_raw).map(|t| TotpCache { code: t.code, next: t.next, expires: Instant::now() + t.valid_for });
 	}
@@ -304,17 +332,29 @@ pub fn draw_edit(frame: &mut Frame, app: &mut App) -> Option<EditView> {
 	let help_items = if editing_field {
 		field_help_items(app.slim_mode, selected == NOTES_INDEX, (selected == PASSWORD_INDEX).then_some(app.show_password))
 	} else {
-		nav_help_items(app.slim_mode, app.show_password, app.tmux_copy())
+		nav_help_items(app.slim_mode, app.entry_field_visible(PASSWORD_INDEX).then_some(app.show_password), app.tmux_copy())
 	};
 	let help_width = full_area.width;
 	let help_lines = wrap_help_items(&help_items, help_width);
 	let (list_area, help_area) = split_edit_area(full_area, help_lines.len());
 	let inner = list_area.inner(Margin { horizontal: 0, vertical: 1 });
-	let notes_label_y = inner.y.saturating_add(NOTES_INDEX as u16);
+	let field_row = |field| app.visible_entry_fields().position(|visible| visible == field);
+	let notes_row = field_row(NOTES_INDEX);
+	let password_row = field_row(PASSWORD_INDEX);
+	let totp_row = field_row(TOTP_INDEX);
+	let selected_row = field_row(selected);
+	let notes_label_y = inner.y.saturating_add(notes_row.unwrap_or(0) as u16);
 	let notes_label_area = Rect { x: inner.x, y: notes_label_y, width: inner.width, height: 1 };
-	let notes_area = notes_area(list_area, inner);
+	let notes_area = notes_area(list_area, inner, notes_row.unwrap_or(0));
 	let notes_width = notes_area.width.saturating_sub(1) as usize;
-	let notes_ranges = if notes.is_empty() { Vec::new() } else { wrap_ranges(notes, notes_width) };
+	let native_notes = terminal_notes.is_some() && notes_area.x == 0 && notes_area.right() == full_area.right();
+	let notes_ranges = if notes_row.is_none() || notes.is_empty() {
+		Vec::new()
+	} else if !(editing_field && selected == NOTES_INDEX) {
+		wrap_at_edge(notes, usize::from(notes_area.width))
+	} else {
+		wrap_ranges(notes, notes_width)
+	};
 	let notes_lines: Vec<Line> = if notes.is_empty() {
 		vec![Line::from(Span::styled("(empty)", placeholder))]
 	} else {
@@ -333,8 +373,7 @@ pub fn draw_edit(frame: &mut Frame, app: &mut App) -> Option<EditView> {
 	};
 	let styles = [label_style, editing_style, normal, placeholder];
 	let group_path = crate::groups_page::path(app, entry.group);
-	// The names only: values can be secret, and are shown in the attributes view.
-	let attribute_names = entry.attributes.iter().map(|attribute| attribute.name.as_str()).collect::<Vec<_>>().join(", ");
+	let attributes = entry.attributes.iter().map(|attribute| attribute.name.as_str()).collect::<Vec<_>>().join(", ");
 	let items = vec![
 		compact_field(selected, NAME_INDEX, "Name", name, vec![], true, styles),
 		compact_field(selected, GROUP_INDEX, "Group", &group_path, vec![], true, styles),
@@ -342,7 +381,7 @@ pub fn draw_edit(frame: &mut Frame, app: &mut App) -> Option<EditView> {
 		compact_field(selected, PASSWORD_INDEX, "Password", "", vec![], !password_is_set, styles),
 		compact_field(selected, URL_INDEX, "URL", url, vec![], true, styles),
 		compact_field(selected, TOTP_INDEX, "TOTP", "", totp_extra, totp_raw.is_empty(), styles),
-		compact_field(selected, ATTRIBUTES_INDEX, "Attributes", &attribute_names, vec![], true, styles),
+		compact_field(selected, ATTRIBUTES_INDEX, "Attributes", &attributes, vec![], true, styles),
 	];
 	let title = if is_new_entry {
 		"New Entry ".to_string()
@@ -351,26 +390,29 @@ pub fn draw_edit(frame: &mut Frame, app: &mut App) -> Option<EditView> {
 	} else {
 		format!("Entry - modified {last_modified} ")
 	};
-	let list = List::new(items).block(super::section(&title, theme, 0));
+	let list = List::new(items.into_iter().enumerate().filter_map(|(field, item)| app.entry_field_visible(field).then_some(item)))
+		.block(super::section(&title, theme, 0));
 	let mut list_state = app.edit_state;
 	if selected == NOTES_INDEX {
 		list_state.select(None);
 	} else {
-		list_state.select(Some(selected));
+		list_state.select(selected_row);
 	}
 	frame.render_stateful_widget(list, list_area, &mut list_state);
 
 	// Render the password separately from the List, hidden unless shown with Control-R.
-	if password_is_set {
-		let field_area = value_area(inner, PASSWORD_INDEX);
+	if password_is_set && let Some(row) = password_row {
+		let field_area = value_area(inner, PASSWORD_INDEX, row);
 		let shown = if app.show_password { Cow::Borrowed(password) } else { Cow::Owned(masked(password)) };
 		frame.render_widget(Paragraph::new(shown.as_ref()).style(normal), field_area);
 	}
 
 	// Render the current TOTP code separately from the List.
 	// The otpauth URI/secret is deliberately not rendered while viewing.
-	if let Some((code, next, valid_for)) = totp_code.as_ref() {
-		let field_area = value_area(inner, TOTP_INDEX);
+	if let Some((code, next, valid_for)) = totp_code.as_ref()
+		&& let Some(row) = totp_row
+	{
+		let field_area = value_area(inner, TOTP_INDEX, row);
 		let line = Line::from(vec![
 			Span::styled(*code, normal.bold()),
 			Span::styled(format!("  {:>2}   (", valid_for.as_secs()), warning),
@@ -385,8 +427,9 @@ pub fn draw_edit(frame: &mut Frame, app: &mut App) -> Option<EditView> {
 	if editing_field
 		&& selected <= TOTP_INDEX
 		&& let Some(editor) = app.field_editor.as_ref()
+		&& let Some(row) = selected_row
 	{
-		let field_area = value_area(inner, selected);
+		let field_area = value_area(inner, selected, row);
 		frame.render_widget(Clear, field_area);
 
 		let available_width = field_area.width as usize;
@@ -406,44 +449,67 @@ pub fn draw_edit(frame: &mut Frame, app: &mut App) -> Option<EditView> {
 			cell.set_style(accent_style);
 		}
 	}
-	let notes_label_style = if selected == NOTES_INDEX { editing_style } else { label_style };
-	let notes_label = Line::from(vec![Span::styled("Notes", notes_label_style), Span::styled(":", normal)]);
-	frame.render_widget(Paragraph::new(notes_label), notes_label_area);
+	if notes_row.is_some() {
+		let notes_label_style = if selected == NOTES_INDEX { editing_style } else { label_style };
+		let notes_label = Line::from(vec![Span::styled("Notes", notes_label_style), Span::styled(":", normal)]);
+		frame.render_widget(Paragraph::new(notes_label), notes_label_area);
 
-	if editing_field && selected == NOTES_INDEX {
-		if let Some(editor) = app.field_editor.as_ref() {
-			frame.render_widget(Clear, notes_area);
-			let text = editor.text();
-			let ranges = wrap_ranges(text, notes_width);
-			let (cursor_row, cursor_col) = cursor_position(text, &ranges, editor.cursor());
-			let visible_height = notes_area.height as usize;
-			if cursor_row < app.field_editor_scroll {
-				app.field_editor_scroll = cursor_row;
-			} else if cursor_row >= app.field_editor_scroll.saturating_add(visible_height) {
-				app.field_editor_scroll = cursor_row - visible_height + 1;
-			}
-			let visible_lines = ranges
-				.iter()
-				.skip(app.field_editor_scroll)
-				.take(visible_height)
-				.map(|r| Line::from(Span::styled(&text[r.clone()], normal)))
-				.collect::<Vec<_>>();
-			frame.render_widget(Paragraph::new(visible_lines).style(super::input_style(theme)), notes_area);
-			let visible = ranges.into_iter().skip(app.field_editor_scroll).take(visible_height);
-			let selection = editor.selection();
-			edit_view = Some(EditView::new(notes_area, visible, text, selection.as_ref()));
-			let visible_row = cursor_row.saturating_sub(app.field_editor_scroll);
-			if selection.is_none() && cursor_col < notes_area.width as usize && visible_row < notes_area.height as usize {
-				let x = notes_area.x.saturating_add(u16::try_from(cursor_col).unwrap_or(u16::MAX));
-				let y = notes_area.y.saturating_add(u16::try_from(visible_row).unwrap_or(u16::MAX));
-				if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
-					cell.set_style(accent_style);
+		if editing_field && selected == NOTES_INDEX {
+			if let Some(editor) = app.field_editor.as_ref() {
+				frame.render_widget(Clear, notes_area);
+				let text = editor.text();
+				let ranges = wrap_ranges(text, notes_width);
+				let (cursor_row, cursor_col) = cursor_position(text, &ranges, editor.cursor());
+				let visible_height = notes_area.height as usize;
+				if cursor_row < app.field_editor_scroll {
+					app.field_editor_scroll = cursor_row;
+				} else if cursor_row >= app.field_editor_scroll.saturating_add(visible_height) {
+					app.field_editor_scroll = cursor_row - visible_height + 1;
+				}
+				let visible_lines = ranges
+					.iter()
+					.skip(app.field_editor_scroll)
+					.take(visible_height)
+					.map(|r| Line::from(Span::styled(&text[r.clone()], normal)))
+					.collect::<Vec<_>>();
+				frame.render_widget(Paragraph::new(visible_lines).style(super::input_style(theme)), notes_area);
+				let visible = ranges.into_iter().skip(app.field_editor_scroll).take(visible_height);
+				let selection = editor.selection();
+				edit_view = Some(EditView::new(notes_area, visible, text, selection.as_ref()));
+				let visible_row = cursor_row.saturating_sub(app.field_editor_scroll);
+				if selection.is_none() && cursor_col < notes_area.width as usize && visible_row < notes_area.height as usize {
+					let x = notes_area.x.saturating_add(u16::try_from(cursor_col).unwrap_or(u16::MAX));
+					let y = notes_area.y.saturating_add(u16::try_from(visible_row).unwrap_or(u16::MAX));
+					if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
+						cell.set_style(accent_style);
+					}
 				}
 			}
+		} else {
+			let visible_lines = notes_lines.into_iter().skip(app.field_editor_scroll).take(notes_area.height as usize).collect::<Vec<_>>();
+			if native_notes && let Some(layout) = terminal_notes {
+				for (row, line) in visible_lines.iter().enumerate() {
+					let width = line.width();
+					if width < usize::from(notes_area.width) {
+						layout.tails.push((width as u16, notes_area.y + row as u16));
+					}
+				}
+
+				let mut visible = notes_ranges.iter().skip(app.field_editor_scroll).take(visible_lines.len()).enumerate().peekable();
+				while let Some((row, first)) = visible.next() {
+					let mut end = first.end;
+					while let Some((_, next)) = visible.next_if(|(_, next)| next.start == end) {
+						end = next.end;
+					}
+					let range = first.start..end;
+					// Only stream text with unambiguous cell widths and no terminal controls.
+					if range.len() > usize::from(notes_area.width) && notes[range.clone()].bytes().all(|b| (b' '..=b'~').contains(&b)) {
+						layout.wraps.push((notes_area.y + row as u16, range));
+					}
+				}
+			}
+			frame.render_widget(Paragraph::new(visible_lines), notes_area);
 		}
-	} else {
-		let visible_lines = notes_lines.into_iter().skip(app.field_editor_scroll).take(notes_area.height as usize).collect::<Vec<_>>();
-		frame.render_widget(Paragraph::new(visible_lines), notes_area);
 	}
 	let help = if let Some(status) = &app.status {
 		Paragraph::new(status.as_str()).style(Style::new().fg(app.theme.warning))
@@ -475,7 +541,7 @@ mod mask_tests {
 		for slim in [false, true] {
 			assert_eq!(reveal_item(slim, false).width(), reveal_item(slim, true).width());
 			for tmux in [false, true] {
-				assert_eq!(nav_help_items(slim, false, tmux).concat().width(), nav_help_items(slim, true, tmux).concat().width());
+				assert_eq!(nav_help_items(slim, Some(false), tmux).concat().width(), nav_help_items(slim, Some(true), tmux).concat().width());
 			}
 		}
 	}

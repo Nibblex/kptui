@@ -7,55 +7,36 @@ use ratatui::{
 	layout::{Constraint, Layout, Rect},
 	style::Style,
 	text::{Line, Span},
-	widgets::{List, ListItem, Paragraph},
+	widgets::Paragraph,
 };
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use super::edit::EditView;
 use crate::app::{App, AttributeEdit};
-use crate::input::fieldview::{cursor_position, wrap_ranges};
+use crate::input::fieldview::{cursor_position, wrap_at_edge, wrap_ranges};
 use crate::util::wrap_help_items;
 
-/// Hides a protected value behind the same dots as a password, as wide as the text.
-fn hidden(text: &str) -> String {
-	text.graphemes(true).map(|cluster| crate::DOT.repeat(cluster.width())).collect()
-}
-
-/// Shows a protected value hidden, unless shown with Control-R.
 fn shown(text: &str, hide: bool) -> Cow<'_, str> {
-	if hide { Cow::Owned(hidden(text)) } else { Cow::Borrowed(text) }
+	if hide { Cow::Owned(super::edit::masked(text)) } else { Cow::Borrowed(text) }
 }
 
-fn help_items(slim_mode: bool, edit: Option<AttributeEdit>, protected: bool, show_protected: bool, tmux_copy: bool) -> Vec<&'static str> {
-	let reveal = match (slim_mode, show_protected) {
-		(true, _) => "[^r]",
-		(false, false) => "[^r] Show",
-		(false, true) => "[^r] Hide",
-	};
-	let mut items = match (edit, slim_mode) {
+/// `shown`: protected values are shown (Control-R). `tmux`: Control-C copies to tmux.
+fn help_items(slim_mode: bool, edit: Option<AttributeEdit>, protected: bool, shown: bool, tmux: bool) -> Vec<&'static str> {
+	let show = if shown { "[^r] Hide" } else { "[^r] Show" };
+	match (edit, slim_mode) {
 		(Some(AttributeEdit::Name(_)), true) => vec!["[Enter]", "[Esc]"],
 		(Some(AttributeEdit::Name(_)), false) => vec!["[Enter] Save name", "[Esc] Cancel"],
-		(Some(AttributeEdit::Value(_)), true) if protected => vec!["[^s]", reveal, "[Esc]"],
 		(Some(AttributeEdit::Value(_)), true) => vec!["[^s]", "[Esc]"],
-		(Some(AttributeEdit::Value(_)), false) if protected => vec!["[^s] Save value", reveal, "[Esc] Cancel"],
+		(Some(AttributeEdit::Value(_)), false) if protected => vec!["[^s] Save value", show, "[Esc] Cancel"],
 		(Some(AttributeEdit::Value(_)), false) => vec!["[^s] Save value", "[Esc] Cancel"],
-		(None, true) => vec!["[Enter]", "[^n]", "[^e]", "[^p]", reveal, "[^d]", "[^s]", "[Esc]"],
-		(None, false) => vec![
-			"[Enter] Edit",
-			"[^n] New",
-			"[^e] Rename",
-			if protected { "[^p] Unprotect" } else { "[^p] Protect" },
-			reveal,
-			"[^d] Delete",
-			"[^s] Save",
-			"[Esc] Back",
-		],
-	};
-	if tmux_copy && edit.is_none() {
-		items.insert(1, if slim_mode { "[^c]" } else { "[^c] Copy" });
+		(None, _) => {
+			let mut items = vec!["[Enter] Edit", "[n] New", "[r] Rename", "[d] Delete", if protected { "[p] Unprotect" } else { "[p] Protect" }, show];
+			if tmux {
+				items.push("[^c] Copy");
+			}
+			items.extend(["[^s] Save", "[Esc] Back"]);
+			items
+		}
 	}
-	items
 }
 
 pub fn draw_attributes(frame: &mut Frame, app: &mut App) -> Option<EditView> {
@@ -70,46 +51,30 @@ pub fn draw_attributes(frame: &mut Frame, app: &mut App) -> Option<EditView> {
 
 	let selected = app.attribute_state.selected().and_then(|index| entry.attributes.get(index));
 	let protected = selected.is_some_and(|attribute| attribute.protected);
-	let help_lines = wrap_help_items(&help_items(app.slim_mode, app.attribute_edit, protected, app.show_protected, app.tmux_copy()), area.width);
+	let show_protected = app.show_protected;
+	let help_lines = wrap_help_items(&help_items(app.slim_mode, app.attribute_edit, protected, show_protected, app.tmux_copy()), area.width);
 	let help_height = u16::try_from(help_lines.len()).unwrap_or(u16::MAX);
-	let [list_area, value_area, help_area] = Layout::vertical([Constraint::Fill(1), Constraint::Fill(1), Constraint::Length(help_height)]).areas(area);
+	let [body, help_area] = Layout::vertical([Constraint::Fill(1), Constraint::Length(help_height)]).areas(area);
+	let name = if entry.name.is_empty() { "New Entry" } else { entry.name.as_str() };
+	let title = format!("Attributes of {name}");
+	let section = super::section(&title, theme, 0);
+	let value_area = section.inner(body);
+	frame.render_widget(section, body);
+	app.attribute_label_rows.clear();
 
-	// The list: names, and the first line of each value.
-	let items: Vec<ListItem> = if entry.attributes.is_empty() {
-		vec![ListItem::new(Span::styled("(none)", placeholder))]
-	} else {
-		entry
-			.attributes
-			.iter()
-			.map(|attribute| {
-				let first = attribute.value.lines().next().unwrap_or_default();
-				let mut line = vec![
-					Span::styled(attribute.name.as_str(), label_style),
-					Span::styled(": ", normal),
-					Span::styled(shown(first, attribute.protected && !app.show_protected), normal),
-				];
-				if attribute.value.contains('\n') {
-					line.push(Span::styled(" ...", placeholder));
-				}
-				ListItem::new(Line::from(line))
-			})
-			.collect()
-	};
-	let title = format!("Attributes of {} ", if entry.name.is_empty() { "the new entry" } else { entry.name.as_str() });
-	let list = List::new(items).block(super::section(&title, theme, 0)).highlight_style(editing_style);
-	frame.render_stateful_widget(list, list_area, &mut app.attribute_state);
-
-	// The value of the selected attribute, or the editor.
 	let value_title = match (app.attribute_edit, selected) {
 		(Some(AttributeEdit::Name(None)), _) => "New attribute name ".to_string(),
 		(Some(AttributeEdit::Name(Some(_))), Some(attribute)) => format!("Rename \"{}\" ", attribute.name),
-		(_, Some(attribute)) if attribute.protected => format!("{} (protected) ", attribute.name),
-		(_, Some(attribute)) => format!("{} ", attribute.name),
-		(_, None) => " ".to_string(),
+		(Some(AttributeEdit::Value(_)), Some(attribute)) => format!("{}:", attribute.name),
+		_ => String::new(),
 	};
-	let section = super::section(&value_title, theme, 0);
-	let inner = section.inner(value_area);
-	frame.render_widget(section, value_area);
+	let inner = if app.attribute_edit.is_some() {
+		let [label, input] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(value_area);
+		frame.render_widget(Paragraph::new(value_title).style(label_style), label);
+		input
+	} else {
+		value_area
+	};
 	let width = usize::from(inner.width.saturating_sub(1));
 	let height = usize::from(inner.height);
 
@@ -125,7 +90,7 @@ pub fn draw_attributes(frame: &mut Frame, app: &mut App) -> Option<EditView> {
 			}
 		}
 		(Some(AttributeEdit::Value(_)), Some(editor)) => {
-			let hide = protected && !app.show_protected;
+			let hide = protected && !show_protected;
 			let text = editor.text();
 			let ranges = wrap_ranges(text, width);
 			let (cursor_row, cursor_column) = cursor_position(text, &ranges, editor.cursor());
@@ -152,22 +117,41 @@ pub fn draw_attributes(frame: &mut Frame, app: &mut App) -> Option<EditView> {
 				cell.set_style(accent_style);
 			}
 		}
-		_ => match selected {
-			Some(attribute) if !attribute.value.is_empty() => {
-				let hide = attribute.protected && !app.show_protected;
-				let ranges = wrap_ranges(&attribute.value, width);
-				app.attribute_scroll = app.attribute_scroll.min(ranges.len().saturating_sub(height));
-				let lines: Vec<Line> = ranges
-					.iter()
-					.skip(app.attribute_scroll)
-					.take(height)
-					.map(|range| Line::from(shown(&attribute.value[range.clone()], hide)))
-					.collect();
-				frame.render_widget(Paragraph::new(lines).style(normal), inner);
+		_ => {
+			let current = app.attribute_state.selected();
+			let mut lines = Vec::new();
+			let mut labels = Vec::new();
+			for (index, attribute) in entry.attributes.iter().enumerate() {
+				let active = current == Some(index);
+				labels.push((lines.len(), index));
+				lines.push(Line::from(vec![
+					Span::styled(attribute.name.as_str(), if active { editing_style } else { label_style }),
+					Span::styled(":", label_style),
+				]));
+				if attribute.value.is_empty() {
+					lines.push(Line::from(Span::styled("(empty)", placeholder)));
+				} else {
+					let hide = attribute.protected && !show_protected;
+					lines.extend(
+						wrap_at_edge(&attribute.value, usize::from(inner.width))
+							.into_iter()
+							.map(|range| Line::from(shown(&attribute.value[range], hide))),
+					);
+				}
 			}
-			Some(_) => frame.render_widget(Paragraph::new(Span::styled("(empty)", placeholder)), inner),
-			None => frame.render_widget(Paragraph::new(Span::styled("[^n] adds an attribute", placeholder)), inner),
-		},
+			if lines.is_empty() {
+				lines.push(Line::from(Span::styled("(empty)", placeholder)));
+			}
+			if app.attribute_scroll == usize::MAX {
+				app.attribute_scroll = current.and_then(|index| labels.get(index)).map_or(0, |&(row, _)| row);
+			}
+			app.attribute_scroll = app.attribute_scroll.min(lines.len().saturating_sub(height));
+			app.attribute_label_rows.extend(labels.into_iter().filter_map(|(row, index)| {
+				let visible = row.checked_sub(app.attribute_scroll)?;
+				(visible < height).then_some((inner.y + visible as u16, index))
+			}));
+			frame.render_widget(Paragraph::new(lines.into_iter().skip(app.attribute_scroll).take(height).collect::<Vec<_>>()).style(normal), inner);
+		}
 	}
 
 	let help = match &app.status {
@@ -181,23 +165,24 @@ pub fn draw_attributes(frame: &mut Frame, app: &mut App) -> Option<EditView> {
 
 #[cfg(test)]
 mod tests {
-	use super::{help_items, hidden};
+	use super::{help_items, shown};
 	use crate::app::AttributeEdit;
 	use unicode_width::UnicodeWidthStr;
 
 	#[test]
 	fn hidden_values_keep_their_width() {
-		assert_eq!(hidden("1234"), "••••");
-		assert_eq!(hidden("猫z").width(), "猫z".width());
+		assert_eq!(shown("1234", true), crate::DOT.repeat(4));
+		assert_eq!(shown("猫z", true).width(), "猫z".width());
 	}
 
 	#[test]
-	fn shows_the_reveal_key_for_protected_values_only_while_editing() {
+	fn help_shows_saving_showing_and_copying() {
+		assert!(help_items(false, Some(AttributeEdit::Value(0)), true, false, false).contains(&"[^s] Save value"));
 		assert!(help_items(false, Some(AttributeEdit::Value(0)), true, false, false).contains(&"[^r] Show"));
 		assert!(!help_items(false, Some(AttributeEdit::Value(0)), false, false, false).contains(&"[^r] Show"));
-		assert!(help_items(false, None, true, true, false).contains(&"[^p] Unprotect"));
-		assert!(help_items(false, None, false, true, false).contains(&"[^r] Hide"));
-		assert!(help_items(false, None, false, false, true).contains(&"[^c] Copy"));
-		assert!(!help_items(false, Some(AttributeEdit::Value(0)), false, false, true).contains(&"[^c] Copy"));
+		let list = help_items(false, None, true, true, false);
+		assert!(list.contains(&"[p] Unprotect") && list.contains(&"[^r] Hide") && list.contains(&"[^s] Save"));
+		assert!(!list.contains(&"[^c] Copy"));
+		assert!(help_items(false, None, true, false, true).contains(&"[^c] Copy"));
 	}
 }

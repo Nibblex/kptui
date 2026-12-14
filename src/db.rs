@@ -176,11 +176,11 @@ fn urlencoding_encode(input: &str) -> String {
 
 /// An additional attribute of an entry: a custom string field, like the
 /// "Additional attributes" in KeePassXC's Advanced section.
-#[derive(Clone, Default, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Default, PartialEq, Eq, Zeroize, ZeroizeOnDrop, serde::Serialize, serde::Deserialize)]
 pub struct Attribute {
 	pub name: String,
 	pub value: String,
-	/// Kept encrypted in memory by KeePass clients, and hidden on screen.
+	/// Stored as a protected KDBX value, and hidden on screen until shown.
 	#[zeroize(skip)]
 	pub protected: bool,
 }
@@ -237,6 +237,14 @@ pub fn entries_of(db: &Database) -> Vec<Entry> {
 		.map(|e| {
 			let date_last_modify = e.times.last_modification.map(|dt| dt.strftime("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default();
 			let mut attributes: Vec<Attribute> = e
+				.fields
+				.iter()
+				.filter(|(name, _)| !is_standard_field(name))
+				.map(|(name, value)| Attribute { name: name.clone(), value: value.get().clone(), protected: value.is_protected() })
+				.collect();
+			sort_attributes(&mut attributes);
+
+			let mut attributes: Vec<_> = e
 				.fields
 				.iter()
 				.filter(|(name, _)| !is_standard_field(name))
@@ -567,7 +575,7 @@ mod tests {
 		let dir = TestDir::new();
 		let database_path = dir.join("attributes.kdbx");
 		let password = Zeroizing::new("correct horse".to_string());
-		let (mut database, key, mut entries) = create_database(&database_path, 10, &password, None, crate::config::MIB).expect("database should be created");
+		let (mut database, key, mut entries) = create_database(&database_path, 1, &password, None, crate::config::MIB).expect("database should be created");
 		{
 			let mut root = database.root_mut();
 			let mut entry = root.add_entry();
@@ -593,15 +601,31 @@ mod tests {
 		entry.attributes[0].protected = true;
 		entry.attributes.remove(1);
 		entry.attributes[1].value = "5678".to_string();
+		entry.attributes[1].protected = false;
 		entry.attributes.push(Attribute { name: "Recovery codes".to_string(), value: "a-b\nc-d".to_string(), protected: true });
 		save_database(&database_path, &key, &mut database, &mut entries).expect("database should be saved");
 
 		let (database, _, entries) = unlock_database(&database_path, &password, None).expect("database should unlock");
 		let names: Vec<(&str, &str, bool)> = entries[0].attributes.iter().map(|a| (a.name.as_str(), a.value.as_str(), a.protected)).collect();
-		assert_eq!(names, [("Account", "42", true), ("PIN", "5678", true), ("Recovery codes", "a-b\nc-d", true)]);
+		assert_eq!(names, [("Account", "42", true), ("PIN", "5678", false), ("Recovery codes", "a-b\nc-d", true)]);
 		let fields = &database.iter_all_entries().next().expect("entry should exist").fields;
 		assert_eq!(fields.len(), 6 + 3, "the standard fields, and the three attributes");
 		assert_eq!(entries[0].password, "secret");
+
+		let destination = dir.join("imported.kdbx");
+		let (mut database, key, _) = create_database(&destination, 1, &password, None, crate::config::MIB).unwrap();
+		let mut imported = crate::import::import_kdbx(&database_path, &password).unwrap();
+		imported[0].id = None;
+		save_database(&destination, &key, &mut database, &mut imported).unwrap();
+		let (_, _, imported) = unlock_database(&destination, &password, None).unwrap();
+		assert!(imported[0].attributes == entries[0].attributes);
+
+		let csv = dir.join("attributes.csv");
+		let json = dir.join("attributes.json");
+		crate::export::export_csv(&csv, &entries).unwrap();
+		crate::export::export_json(&json, &entries).unwrap();
+		assert!(crate::import::import_csv(&csv).unwrap()[0].attributes == entries[0].attributes);
+		assert!(crate::import::import_json(&json).unwrap()[0].attributes == entries[0].attributes);
 	}
 
 	#[test]

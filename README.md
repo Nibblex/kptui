@@ -5,17 +5,18 @@
 [![license](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://github.com/pepa65/kptui/blob/main/LICENSE.md)
 [![downloads](https://img.shields.io/crates/d/kptui.svg)](https://crates.io/crates/kptui)
 
-# kptui 0.48.1-nibblex.1
+# kptui 0.51.1-nibblex.1
 ## About this fork
 This is a fork of [pepa65/kptui](https://github.com/pepa65/kptui), which deliberately stays small.
 It adds what a KeePassXC user on a text console or over SSH may miss:
 * **Remote vaults over SFTP**: `database = "sftp://host/path/vault.kdbx"`, used through a local copy,
   with changes from other devices merged in when saving.
-* **Additional attributes**: the custom fields of KeePassXC's Advanced section, shown and editable.
+* **More on attributes**: in the Attributes view, `Ctrl-r` shows protected values, `Ctrl-c` copies a value
+  to tmux, and `Ctrl-s` saves the entry.
 
 To install it: `cargo install --git https://github.com/Nibblex/kptui --branch nibblex --locked kptui`,
 or get a binary from the [releases](https://github.com/Nibblex/kptui/releases).
-`kptui version` shows the fork's version, like `0.48.1-nibblex.1`. Everything below describes this fork,
+`kptui version` shows the fork's version, like `0.51.1-nibblex.1`. Everything below describes this fork,
 but the download links in "Installing" are upstream's.
 
 **Highly secure TUI password manager for [KeePass](https://keepass.info/) KDBX vaults (includes Linux GUI)**
@@ -51,16 +52,16 @@ but the download links in "Installing" are upstream's.
   - Select the Recycle Bin group to browse its contents. Deleting this group permanently empties it.
 * **Hidden passwords**: In an entry, the password shows as dots until `Ctrl-r` shows it, and `Ctrl-r` hides it again.
   This works while editing the password too, and it's hidden again whenever an entry gets opened or closed.
-* **Additional attributes**: The custom fields of an entry, like the "Additional attributes" in KeePassXC's
-  Advanced section, or the extra fields of KeePass2Android. The Attributes line of an entry lists their names,
-  and `Enter` on it opens them, with the selected value below the list:
-  - `Enter` edits the value (which can have several lines), `Ctrl-n` adds an attribute,
-    `Ctrl-e` renames it and `Ctrl-d` deletes it. With Clear-tmux set, `Ctrl-c` copies the value to tmux.
-  - Protected values show as dots until `Ctrl-r` shows them. `Ctrl-p` protects or unprotects an attribute.
-  - `Ctrl-s` saves the entry, and `Esc` goes back to it.
+* **Attributes**: Open the Attributes row on an entry to view or modify its custom fields.
+  KDBX, CSV and kptui JSON import/export preserve attribute values and protection flags.
+  CSV adds an `attributes` column with a JSON array when there are attributes to export.
+  CSV and JSON contain the values in plaintext, including protected ones!
+  In this fork, in the Attributes view `Ctrl-r` shows or hides protected values (also while editing one),
+  `Ctrl-c` copies the selected value to tmux (with Clear-tmux set), and `Ctrl-s` saves the entry.
 * **TOTP codes**: Generates live 2FA codes (current and next, with countdown)
   from a stored seed and saves `otpauth://` URI.
   - Editable as: `SECRET [DIGITS [PERIOD]]` (`PERIOD` defaults to `30`, and `DIGITS` to `6`)
+* **Hidden fields**: Fields can be configured (in the Config) to not show on the Entry screen.
 * **Auto-exit**: The whole app can close itself automatically after a set period of inactivity
   in seconds (`0`: stays open indefinitely).
 * **Themeable**: Ships with a range of themes and supports custom themes.
@@ -113,7 +114,7 @@ but the download links in "Installing" are upstream's.
 
 ## Usage
 ```
-kptui 0.48.1 - Highly secure TUI password manager for KeePass KDBX files (+GUI)
+kptui 0.51.1 - Highly secure TUI password manager for KeePass KDBX files (+GUI)
 Usage: kptui [tui | slim | gui | readme | help | version] [NAME[.toml]]
   NAME[.toml] (default: config) selects configfile ~/.config/kptui/NAME.toml
 ```
@@ -124,7 +125,7 @@ Usage: kptui [tui | slim | gui | readme | help | version] [NAME[.toml]]
 ## Installing
 ### Download static single-binary `kptui` for amd64 Linux
 ```
-wget https://github.com/pepa65/kptui/releases/download/0.48.1/kptui
+wget https://github.com/pepa65/kptui/releases/download/0.51.1/kptui
 sudo mv kptui /usr/local/bin
 sudo chown root:root /usr/local/bin/kptui
 sudo chmod +x /usr/local/bin/kptui
@@ -132,14 +133,14 @@ sudo chmod +x /usr/local/bin/kptui
 
 ### Download static single-binary `kptui` for Android
 ```
-wget -O kptui https://github.com/pepa65/kptui/releases/download/0.48.1/kptui_android
+wget -O kptui https://github.com/pepa65/kptui/releases/download/0.51.1/kptui_android
 sudo chmod +x /usr/local/bin/kptui
 ```
 
 ### Download deb/rpm `kpgui` for amd64 Linux
 ```
-wget https://github.com/pepa65/kptui/releases/download/0.48.1/kpgui_0.48.1-1_amd64.deb
-wget https://github.com/pepa65/kptui/releases/download/0.48.1/kpgui_0.48.1-1.x86_64.rpm
+wget https://github.com/pepa65/kptui/releases/download/0.51.1/kpgui_0.51.1-1_amd64.deb
+wget https://github.com/pepa65/kptui/releases/download/0.51.1/kpgui_0.51.1-1.x86_64.rpm
 ```
 
 ### Install with cargo
@@ -187,8 +188,10 @@ It will be installed in `~/.cargo/bin/` which will need to be added to `PATH`!
   - If a keyfile is required, that can also be set in the Config screen with `Ctrl-c` in the Login screen.
   - Alternative configfiles can be initiated/selected from the commandline: `kptui new` creates (or uses)
    `~/.config/kptui/new.toml`
-* The interface requires a terminal dimensions of at least 44 colums by 24 rows (but 24x12 is still functional).
-* Run in smaller terminals with: `kptui slim` (at least 27 columns by 10 rows required, but 19x11 is still functional).
+* By default, `kptui` starts in Slim mode if the terminal is narrower than 56 columns or shorter than 24 rows.
+  This is a startup threshold, not a minimum size. Resizing does not switch modes.
+* Use `kptui tui` to force the full interface or `kptui slim` to force Slim mode.
+  Some text, including login hints, can be clipped in small terminals even in Slim mode.
 * To show the version: `kptui version`
 * To show a short help: `kptui help`
 * A password can also be provided non-interactively:

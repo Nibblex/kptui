@@ -259,10 +259,29 @@ impl Session {
 				self.edit_view = None;
 				self.readonly_selection = None;
 				let was_editing = self.app.editing_field;
+				let was_attributes = self.app.attributes_open;
 				app::handle_key(&mut self.app, key);
 				self.redraw = true;
-				if self.app.screen != Screen::Edit || was_editing != self.app.editing_field {
+				if self.app.screen != Screen::Edit || was_editing != self.app.editing_field || was_attributes != self.app.attributes_open {
 					return SelectionChange::Clear;
+				}
+			}
+			Input::Press { button: 1, x, y, time }
+				if self.app.screen == Screen::Edit && self.app.attributes_open && !self.app.editing_field && !self.app.confirm_attribute_delete =>
+			{
+				let index = self
+					.viewport
+					.row_at(x, y)
+					.and_then(|row| self.app.attribute_label_rows.iter().find(|&&(y, _)| usize::from(y) == row).map(|&(_, index)| index));
+				let open = double_click(&mut self.last_click, index.map(ClickTarget::Attribute), time);
+				if let Some(index) = index {
+					crate::input::attributes::select(&mut self.app, index);
+					self.app.last_activity = Instant::now();
+					self.app.status = None;
+					if open {
+						app::handle_key(&mut self.app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+					}
+					self.redraw = true;
 				}
 			}
 			Input::Press { button: 1, x, y, time } if self.app.screen == Screen::Groups => {
@@ -315,23 +334,23 @@ impl Session {
 				self.readonly_press = None;
 				self.redraw |= self.readonly_selection.take().is_some();
 				let (column, row) = self.viewport.grid_position(x, y);
-				let target = self
-					.viewport
-					.row_at(x, y)
-					.and_then(|row| field_at_position(GRID_AREA, self.app.slim_mode, self.app.tmux_copy(), column, row as u16))
-					.and_then(|(field, on_label)| {
-						if on_label {
-							self.app.edit_state.select(Some(field));
-							self.app.status = None;
-							self.redraw = true;
-							return Some(ReadonlyTarget::Label(field));
-						}
-						let (view, text) = readonly_view(GRID_AREA, &self.app, field, None)?;
-						let line = view.line_at(row)?;
-						let offset = view.offset_at(text, column, row, false)?;
-						self.readonly_selection = Some(ReadonlySelection { field, anchor: offset, end: offset });
-						Some(ReadonlyTarget::Line { field, start: line.start, end: line.end })
-					});
+				let target =
+					self.viewport
+						.row_at(x, y)
+						.and_then(|row| field_at_position(GRID_AREA, &self.app, column, row as u16))
+						.and_then(|(field, on_label)| {
+							if on_label {
+								self.app.edit_state.select(Some(field));
+								self.app.status = None;
+								self.redraw = true;
+								return Some(ReadonlyTarget::Label(field));
+							}
+							let (view, text) = readonly_view(GRID_AREA, &self.app, field, None)?;
+							let line = view.line_at(row)?;
+							let offset = view.offset_at(text, column, row, false)?;
+							self.readonly_selection = Some(ReadonlySelection { field, anchor: offset, end: offset });
+							Some(ReadonlyTarget::Line { field, start: line.start, end: line.end })
+						});
 				if let Some(target) = target {
 					self.app.last_activity = Instant::now();
 					self.readonly_press = Some(ReadonlyPress { target, time, origin: (x, y), moved: false });
@@ -448,6 +467,7 @@ impl ReadonlySelection {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClickTarget {
+	Attribute(usize),
 	Entry(usize),
 	Group(Option<keepass::db::GroupId>),
 	Readonly(ReadonlyTarget),
@@ -655,18 +675,30 @@ mod tests {
 	#[test]
 	fn entry_hit_test_distinguishes_labels_and_values() {
 		let area = Rect::new(0, 0, GRID.width, GRID.height);
-		let hit = |column, row| field_at_position(area, false, false, column, row);
+		let mut app = crate::app::start(false, zeroize::Zeroizing::new(String::new()));
+		let hit = |column, row| field_at_position(area, &app, column, row);
 		assert_eq!(hit(0.0, 0), None);
 		// Name, Group, User, Password, URL, TOTP and Attributes, then Notes.
 		for field in 0..7 {
 			assert_eq!(hit(0.0, field as u16 + 1), Some((field, true)));
 			assert_eq!(hit(20.0, field as u16 + 1), Some((field, false)));
 		}
+		assert_eq!(hit(0.0, 7), Some((6, true)));
+		assert_eq!(hit(20.0, 7), Some((6, false)));
 		assert_eq!(hit(0.0, 8), Some((7, true)));
-		assert_eq!(hit(20.0, 8), Some((7, false)));
-		assert_eq!(hit(0.0, 9), Some((7, false)));
 		assert_eq!(hit(0.0, GRID.height - 2), Some((7, false)));
 		assert_eq!(hit(0.0, GRID.height - 1), None);
+
+		app.edit_target = Some(0);
+		app.config.hide_fields = crate::config::ENTRY_FIELDS
+			.iter()
+			.map(|&(field, _)| field)
+			.filter(|field| !matches!(field, crate::config::EntryField::User | crate::config::EntryField::Attributes | crate::config::EntryField::Notes))
+			.collect();
+		assert_eq!(field_at_position(area, &app, 0.0, 1), Some((2, true)));
+		assert_eq!(field_at_position(area, &app, 0.0, 2), Some((6, true)));
+		assert_eq!(field_at_position(area, &app, 0.0, 3), Some((7, true)));
+		assert_eq!(field_at_position(area, &app, 20.0, 3), Some((7, false)));
 	}
 
 	#[test]
