@@ -59,7 +59,7 @@ impl Default for FieldEditor {
 
 impl FieldEditor {
 	/// Creates a single-line editor containing `text`, with the cursor at
-	/// the end of the field, ready to add to the text or delete from it.
+	/// the end of the field.
 	pub fn with_text(text: impl Into<String>) -> Self {
 		Self::with_mode(text, FieldMode::SingleLine)
 	}
@@ -70,8 +70,7 @@ impl FieldEditor {
 		Self::with_mode(text, FieldMode::Multiline)
 	}
 
-	/// Creates an editor with an explicitly selected mode. A single-line field
-	/// starts with the cursor at the end, a multiline one at the beginning.
+	/// Creates an editor with an explicitly selected mode.
 	pub fn with_mode(text: impl Into<String>, mode: FieldMode) -> Self {
 		let text = text.into();
 		let cursor = if mode == FieldMode::SingleLine { text.len() } else { 0 };
@@ -531,9 +530,18 @@ mod tests {
 	}
 
 	#[test]
-	fn single_line_starts_at_the_end_and_multiline_at_the_beginning() {
-		assert_eq!(FieldEditor::with_text("abc").cursor(), 3);
-		assert_eq!(FieldEditor::with_multiline_text("abc\ndef").cursor(), 0);
+	fn single_line_cursor_starts_after_the_value() {
+		let text = "日本abc ";
+		let editor = FieldEditor::with_text(text);
+
+		assert_eq!(editor.cursor(), text.len());
+	}
+
+	#[test]
+	fn multiline_cursor_starts_at_beginning() {
+		let editor = FieldEditor::with_multiline_text("one\ntwo");
+
+		assert_eq!(editor.cursor(), 0);
 	}
 
 	#[test]
@@ -582,6 +590,7 @@ mod tests {
 	#[test]
 	fn home_and_end_cover_entire_single_line_field() {
 		let mut editor = FieldEditor::with_text("one");
+		editor.home();
 
 		editor.end();
 		assert_eq!(editor.cursor(), 3);
@@ -631,13 +640,12 @@ mod tests {
 	#[test]
 	fn ctrl_n_is_ignored() {
 		let mut editor = FieldEditor::with_text("abc");
-		editor.home();
 
 		let action = editor.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
 
 		assert_eq!(action, EditAction::Continue);
-		assert_eq!(editor.text(), "nabc");
-		assert_eq!(editor.cursor(), 1);
+		assert_eq!(editor.text(), "abcn");
+		assert_eq!(editor.cursor(), 4);
 	}
 
 	#[test]
