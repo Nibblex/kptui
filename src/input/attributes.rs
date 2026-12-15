@@ -3,8 +3,8 @@
 //!
 //! Changes go into the open entry, and get saved with it (Control-S).
 //!
-//! This fork adds: Control-R shows or hides protected values, Control-C copies
-//! the selected value to tmux, and Control-S saves the entry from here.
+//! This fork adds: Control-R shows or hides protected values, and Control-S
+//! saves the entry from here.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use zeroize::Zeroize;
@@ -68,11 +68,17 @@ pub fn handle_attributes_input(app: &mut App, key: KeyEvent) {
 
 	app.status = None;
 	let code = crate::input::normalize_shortcut(key.code);
+	if code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) && app.tmux_copy() {
+		if let (Some(index), Some(entry)) = (selected(app), app.edit_entry.as_ref()) {
+			let attribute = &entry.attributes[index];
+			app.status = Some(app.tmux_buffer.copy_status("Attribute", &attribute.value, app.config.clear_tmux));
+		}
+		return;
+	}
 	// Control-N and Control-D work like N and D.
 	if key.modifiers.contains(KeyModifiers::CONTROL) && !matches!(code, KeyCode::Char('n' | 'd')) {
 		match code {
 			KeyCode::Char('r') => app.show_protected = !app.show_protected,
-			KeyCode::Char('c') if app.tmux_copy() => copy_selected(app),
 			KeyCode::Char('s') => crate::input::edit::request_save(app),
 			_ => {}
 		}
@@ -158,27 +164,6 @@ fn handle_editor_input(app: &mut App, key: KeyEvent) {
 		}
 		EditAction::Accept => commit(app),
 	}
-}
-
-/// Copies the selected value to a tmux paste buffer, like Control-C on an entry.
-fn copy_selected(app: &mut App) {
-	let Some(index) = selected(app) else {
-		return;
-	};
-	let Some(attribute) = app.edit_entry.as_ref().and_then(|entry| entry.attributes.get(index)) else {
-		return;
-	};
-	if attribute.value.is_empty() {
-		app.status = Some(format!("{} is empty, nothing copied", attribute.name));
-		return;
-	}
-	let clear_after = app.config.clear_tmux;
-	let result = app.tmux_buffer.copy(&attribute.value, clear_after);
-	let name = &attribute.name;
-	app.status = Some(match result {
-		Ok(()) => format!("{name} copied to tmux; expires in {}s", clear_after.as_secs()),
-		Err(error) => format!("{name} not copied: {error:#}"),
-	});
 }
 
 fn commit(app: &mut App) {

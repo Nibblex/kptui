@@ -19,8 +19,8 @@ fn shown(text: &str, hide: bool) -> Cow<'_, str> {
 	if hide { Cow::Owned(super::edit::masked(text)) } else { Cow::Borrowed(text) }
 }
 
-/// `shown`: protected values are shown (Control-R). `tmux`: Control-C copies to tmux.
-fn help_items(slim_mode: bool, edit: Option<AttributeEdit>, protected: bool, shown: bool, tmux: bool) -> Vec<&'static str> {
+/// `shown`: protected values are shown (Control-R).
+fn help_items(slim_mode: bool, edit: Option<AttributeEdit>, protected: bool, shown: bool, tmux_copy: bool) -> Vec<&'static str> {
 	let show = if shown { "[^r] Hide" } else { "[^r] Show" };
 	match (edit, slim_mode) {
 		(Some(AttributeEdit::Name(_)), true) => vec!["[Enter]", "[Esc]"],
@@ -30,9 +30,7 @@ fn help_items(slim_mode: bool, edit: Option<AttributeEdit>, protected: bool, sho
 		(Some(AttributeEdit::Value(_)), false) => vec!["[^s] Save value", "[Esc] Cancel"],
 		(None, _) => {
 			let mut items = vec!["[Enter] Edit", "[n] New", "[r] Rename", "[d] Delete", if protected { "[p] Unprotect" } else { "[p] Protect" }, show];
-			if tmux {
-				items.push("[^c] Copy");
-			}
+			items.extend(tmux_copy.then_some(if slim_mode { "[^c]" } else { "[^c] Copy" }));
 			items.extend(["[^s] Save", "[Esc] Back"]);
 			items
 		}
@@ -52,7 +50,8 @@ pub fn draw_attributes(frame: &mut Frame, app: &mut App) -> Option<EditView> {
 	let selected = app.attribute_state.selected().and_then(|index| entry.attributes.get(index));
 	let protected = selected.is_some_and(|attribute| attribute.protected);
 	let show_protected = app.show_protected;
-	let help_lines = wrap_help_items(&help_items(app.slim_mode, app.attribute_edit, protected, show_protected, app.tmux_copy()), area.width);
+	let tmux_copy = selected.is_some() && app.tmux_copy();
+	let help_lines = wrap_help_items(&help_items(app.slim_mode, app.attribute_edit, protected, show_protected, tmux_copy), area.width);
 	let help_height = u16::try_from(help_lines.len()).unwrap_or(u16::MAX);
 	let [body, help_area] = Layout::vertical([Constraint::Fill(1), Constraint::Length(help_height)]).areas(area);
 	let name = if entry.name.is_empty() { "New Entry" } else { entry.name.as_str() };
