@@ -236,13 +236,6 @@ pub fn entries_of(db: &Database) -> Vec<Entry> {
 	db.iter_all_entries()
 		.map(|e| {
 			let date_last_modify = e.times.last_modification.map(|dt| dt.strftime("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default();
-			let mut attributes: Vec<Attribute> = e
-				.fields
-				.iter()
-				.filter(|(name, _)| !is_standard_field(name))
-				.map(|(name, value)| Attribute { name: name.clone(), value: value.get().clone(), protected: value.is_protected() })
-				.collect();
-			sort_attributes(&mut attributes);
 
 			let mut attributes: Vec<_> = e
 				.fields
