@@ -11,8 +11,9 @@ This is a fork of [pepa65/kptui](https://github.com/pepa65/kptui), which deliber
 It adds what a KeePassXC user on a text console or over SSH may miss:
 * **Remote vaults over SFTP**: `database = "sftp://host/path/vault.kdbx"`, used through a local copy,
   with changes from other devices merged in when saving.
-* **More on attributes**: in the Attributes view, `Ctrl-r` shows protected values, `Ctrl-c` copies a value
-  to tmux, and `Ctrl-s` saves the entry.
+* **More on attributes**: in the Attributes view, `Ctrl-r` shows protected values, `Ctrl-c` copies the value
+  of the selected attribute to tmux (upstream copies the fields of an entry, but not attributes),
+  and `Ctrl-s` saves the entry.
 
 To install it: `cargo install --git https://github.com/Nibblex/kptui --branch nibblex --locked kptui`,
 or get a binary from the [releases](https://github.com/Nibblex/kptui/releases).
